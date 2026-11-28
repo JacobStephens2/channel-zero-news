@@ -67,7 +67,7 @@ captures room metadata, the catalog and host credential once; `apply` is its onl
 intent operation. It owns roster/round transitions, authorization, assignments,
 join replay, slides and ordered `Reaction` vectors (`broadcasts`, `direct`,
 `effects`). Mutable representation, raw transitions and projection helpers are
-private to `room_game.rs`. The actor supplies trusted connection role/name,
+private to the `room_game` module. The actor supplies trusted connection role/name,
 retains immutable room-code metadata and executes effects sequentially after
 delivery enqueueing. Shared `PromptSet`, `Phase`, `Slide`, `ArchivedEntry` and
 limits remain at their existing `state` import paths. There is no state getter

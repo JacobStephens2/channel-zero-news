@@ -27,8 +27,8 @@ pub(super) enum SlideMove {
 impl PerformanceDeck {
     /// Mirror the original game.php carousel, in roster order.
     pub(super) fn new(entries: &[ArchivedEntry]) -> Self {
-        let mut slides =
-            Vec::with_capacity(projected_length(entries.iter().map(|e| e.prompts.len())));
+        let projected_total = projected_length(entries.iter().map(|entry| entry.prompts.len()));
+        let mut slides = Vec::with_capacity(projected_total);
         slides.push(Slide::Rules);
 
         for (index, entry) in entries.iter().enumerate() {
@@ -62,6 +62,7 @@ impl PerformanceDeck {
 
         slides.push(Slide::Credits);
         slides.push(Slide::Blank);
+        debug_assert_eq!(slides.len(), projected_total);
         Self { slides, index: 0 }
     }
 
