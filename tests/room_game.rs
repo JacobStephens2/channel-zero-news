@@ -453,30 +453,33 @@ fn full_roster_rejects_new_names_but_allows_existing_or_missing_join_names() {
 
 #[test]
 fn assignments_follow_roster_ring_and_catalog_round_robin() {
-    let mut game = lobby(&["Ann", "Bo", "Cy"]);
+    let mut prompt_sets = catalog();
+    prompt_sets.push(PromptSet {
+        id: 10,
+        name: "Duplicate headlines".into(),
+        author: "Eric".into(),
+        prompts: vec![],
+    });
+    let mut game = RoomGame::new("ABCD", prompt_sets, "secret-token");
+    for name in ["Ann", "Bo", "Cy", "Dee"] {
+        replay(&mut game, Role::Player, Some(name));
+    }
+    let players = [("Ann", false), ("Bo", false), ("Cy", false), ("Dee", false)];
     expect_replay(
         &mut game,
         Role::Player,
         Some("Ann"),
-        &room(
-            Phase::Lobby,
-            &[("Ann", false), ("Bo", false), ("Cy", false)],
-            0,
-            12,
-        ),
+        &room(Phase::Lobby, &players, 0, 15),
         vec![],
     );
-    let snapshot = room(
-        Phase::Collecting,
-        &[("Ann", false), ("Bo", false), ("Cy", false)],
-        0,
-        17,
-    );
+    let snapshot = room(Phase::Collecting, &players, 0, 22);
     expect_host_mutation(&mut game, ClientMsg::StartCollecting, &snapshot);
+    // Cy's duplicate ID resolves to the first set, and Dee wraps to that set.
     for (name, partner, prompts) in [
         ("Ann", "Bo", vec!["News: ", "Weather: "]),
         ("Bo", "Cy", vec!["Sports: "]),
-        ("Cy", "Ann", vec!["News: ", "Weather: "]),
+        ("Cy", "Dee", vec!["News: ", "Weather: "]),
+        ("Dee", "Ann", vec!["News: ", "Weather: "]),
     ] {
         expect_replay(
             &mut game,
@@ -830,6 +833,68 @@ fn full_round_preserves_deck_replay_archive_and_owned_effect_snapshots() {
         ClientMsg::AddPlayer { name: "Cy".into() },
         &room(Phase::Lobby, &[("Cy", false)], 0, 6),
     );
+    expect_host_mutation(
+        &mut game,
+        ClientMsg::StartCollecting,
+        &room(Phase::Collecting, &[("Cy", false)], 0, 8),
+    );
+    let second_submitted = room(Phase::Collecting, &[("Cy", true)], 0, 8);
+    assert_eq!(
+        submit(&mut game, "Cy", &["comets", "snow"], "until tomorrow"),
+        Reaction {
+            broadcasts: vec![progress(&second_submitted), state(&second_submitted)],
+            ..Reaction::default()
+        }
+    );
+    assert_eq!(
+        host(&mut game, ClientMsg::StartGame),
+        Reaction {
+            broadcasts: vec![
+                ServerMsg::GameStarted { total_slides: 8 },
+                slide(0, 8, Slide::Rules, Some("Cy")),
+                state(&room(Phase::Performing, &[("Cy", true)], 0, 8)),
+            ],
+            direct: vec![],
+            effects: vec![Effect::SaveFinalResponses(vec![ArchivedEntry {
+                name: "Cy".into(),
+                partner: Some("Cy".into()),
+                prompt_set_id: Some(10),
+                prompts: vec!["News: ".into(), "Weather: ".into()],
+                responses: vec!["comets".into(), "snow".into()],
+                signoff: "until tomorrow".into(),
+            }])],
+        }
+    );
+    let second_script = slide(
+        3,
+        8,
+        Slide::Script {
+            reader: "Cy".into(),
+            text: "News: comets".into(),
+        },
+        Some("Cy"),
+    );
+    let second_performance = room(Phase::Performing, &[("Cy", true)], 3, 8);
+    assert_eq!(
+        game.apply(Role::Player, Some("Cy"), ClientMsg::GotoSlide { index: 3 }),
+        Reaction {
+            broadcasts: vec![second_script.clone(), state(&second_performance)],
+            ..Reaction::default()
+        }
+    );
+    for (role, name) in [
+        (Role::Host, None),
+        (Role::Player, Some("Cy")),
+        (Role::Display, None),
+    ] {
+        expect_replay(
+            &mut game,
+            role,
+            name,
+            &second_performance,
+            vec![second_script.clone()],
+        );
+    }
     assert_eq!(
         archive.effects,
         vec![Effect::ArchiveRound(finalized_entries())]
@@ -843,6 +908,7 @@ fn navigation_checks_rules_reader_handoff_host_override_and_saturation() {
     for (role, name) in [
         (Role::Display, Some("Bo")),
         (Role::Player, Some("Ann")),
+        (Role::Player, Some("bo")),
         (Role::Player, None),
     ] {
         rejected(
@@ -900,11 +966,14 @@ fn navigation_checks_rules_reader_handoff_host_override_and_saturation() {
             ..Reaction::default()
         }
     );
-    for index in [12, usize::MAX] {
+    for (role, name, index) in [
+        (Role::Host, None, 12),
+        (Role::Player, Some("Ann"), usize::MAX),
+    ] {
         rejected(
             &mut game,
-            Role::Host,
-            None,
+            role,
+            name,
             ClientMsg::GotoSlide { index },
             ErrorCode::InvalidTransition,
             &format!("slide index {index} is out of range"),
@@ -1056,6 +1125,12 @@ fn phase_and_authorization_rejections_keep_error_precedence_and_replay() {
             );
         }
         if phase != Phase::Performing {
+            let (controller, other) = match phase {
+                Phase::Lobby => ("", "Ann"),
+                Phase::Collecting => ("Bo", "Ann"),
+                Phase::Archived => ("Ann", "Bo"),
+                Phase::Performing => unreachable!(),
+            };
             for intent in [
                 ClientMsg::AdvanceSlide,
                 ClientMsg::PrevSlide,
@@ -1065,9 +1140,25 @@ fn phase_and_authorization_rejections_keep_error_precedence_and_replay() {
                     &mut game,
                     Role::Host,
                     None,
-                    intent,
+                    intent.clone(),
                     ErrorCode::InvalidTransition,
                     &wrong_phase,
+                );
+                rejected(
+                    &mut game,
+                    Role::Player,
+                    Some(controller),
+                    intent.clone(),
+                    ErrorCode::InvalidTransition,
+                    &wrong_phase,
+                );
+                rejected(
+                    &mut game,
+                    Role::Player,
+                    Some(other),
+                    intent,
+                    ErrorCode::Forbidden,
+                    "only the host or the current reader can move the carousel",
                 );
             }
         }
@@ -1090,6 +1181,7 @@ fn phase_and_authorization_rejections_keep_error_precedence_and_replay() {
                 host(&mut game, ClientMsg::StartGame);
             }
             Phase::Performing => {
+                host(&mut game, ClientMsg::GotoSlide { index: 6 });
                 host(&mut game, ClientMsg::ArchiveRound);
             }
             Phase::Archived => {
@@ -1098,7 +1190,7 @@ fn phase_and_authorization_rejections_keep_error_precedence_and_replay() {
                     &mut game,
                     Role::Display,
                     None,
-                    &room(Phase::Archived, &[("Ann", true), ("Bo", true)], 0, 12),
+                    &room(Phase::Archived, &[("Ann", true), ("Bo", true)], 6, 12),
                     vec![],
                 );
                 host(&mut game, ClientMsg::NewRound);
@@ -1111,5 +1203,13 @@ fn phase_and_authorization_rejections_keep_error_precedence_and_replay() {
         None,
         &room(Phase::Lobby, &[], 0, 3),
         vec![],
+    );
+    rejected(
+        &mut game,
+        Role::Player,
+        Some(""),
+        ClientMsg::AdvanceSlide,
+        ErrorCode::Forbidden,
+        "only the host or the current reader can move the carousel",
     );
 }

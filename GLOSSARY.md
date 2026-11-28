@@ -24,7 +24,10 @@ draft responses and sign-off, submission acknowledgement, and prompt-form
 presentation for the room's current round; it does not own the Room session or
 authoritative game state.
 
-**Performance stage**: a tab's presentation of the room's current performance,
+**Performance deck** is Room game's authoritative ordered slide sequence and
+cursor for one finalized round, including the controller rules for its slides.
+
+**Performance stage** presents the Performance deck in a tab,
 including slide content and index, reader/controller affordances, display stage
 dismissal, sizing, and carousel input; it uses Room session identity and server
 events and owns neither authoritative game state nor Player round participation.

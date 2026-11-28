@@ -5,11 +5,14 @@
 //! identity and owns delivery and best-effort execution of returned effects.
 //! No mutable game representation or raw transition is exposed.
 
+mod performance_deck;
+
+use performance_deck::{CurrentSlide, PerformanceDeck, SlideMove};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{ClientMsg, ErrorCode, PlayerStatus, Role, RoomSnapshot, ServerMsg};
 use crate::state::{
-    ArchivedEntry, Phase, PromptSet, Slide, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_PLAYERS,
+    ArchivedEntry, Phase, PromptSet, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_PLAYERS,
     MAX_SUBMISSION_CHARS,
 };
 
@@ -100,26 +103,26 @@ impl RoomGame {
             ClientMsg::StartGame => match require_host(role) {
                 Err(r) => r,
                 Ok(()) => match state.start_game() {
-                    Ok(()) => Reaction {
+                    Ok((current, entries)) => Reaction {
                         broadcasts: vec![
                             ServerMsg::GameStarted {
-                                total_slides: state.total_slides(),
+                                total_slides: current.total,
                             },
-                            slide_changed(state),
+                            slide_changed(current),
                             room_state(state),
                         ],
                         direct: vec![],
                         // The round's responses are now final — persist them.
-                        effects: vec![Effect::SaveFinalResponses(state.round_entries())],
+                        effects: vec![Effect::SaveFinalResponses(entries)],
                     },
                     Err(e) => Reaction::direct_only(transition_error(e)),
                 },
             },
 
-            ClientMsg::AdvanceSlide => control_slide(state, role, name, |s| s.advance_slide()),
-            ClientMsg::PrevSlide => control_slide(state, role, name, |s| s.prev_slide()),
+            ClientMsg::AdvanceSlide => control_slide(state, role, name, SlideMove::Next),
+            ClientMsg::PrevSlide => control_slide(state, role, name, SlideMove::Previous),
             ClientMsg::GotoSlide { index } => {
-                control_slide(state, role, name, move |s| s.goto_slide(index))
+                control_slide(state, role, name, SlideMove::Goto(index))
             }
 
             ClientMsg::ArchiveRound => match require_host(role) {
@@ -218,8 +221,8 @@ struct GameState {
     players: Vec<Player>,
     /// Prompt sets available to this room (loaded from the DB at room creation).
     prompt_sets: Vec<PromptSet>,
-    /// Current carousel index while `Performing`.
-    current_slide: usize,
+    /// Finalized at the start of a performance and retained through archive.
+    performance_deck: Option<PerformanceDeck>,
 }
 
 impl GameState {
@@ -229,7 +232,7 @@ impl GameState {
             phase: Phase::Lobby,
             players: Vec::new(),
             prompt_sets,
-            current_slide: 0,
+            performance_deck: None,
         }
     }
 
@@ -245,8 +248,11 @@ impl GameState {
         self.players.iter().position(|p| p.name == name)
     }
 
-    fn prompt_set(&self, id: i64) -> Option<&PromptSet> {
-        self.prompt_sets.iter().find(|p| p.id == id)
+    fn assigned_prompts(&self, player: &Player) -> &[String] {
+        player
+            .prompt_set_id
+            .and_then(|id| self.prompt_sets.iter().find(|set| set.id == id))
+            .map_or(&[], |set| set.prompts.as_slice())
     }
 
     // ----- roster management (Lobby only) -------------------------------------
@@ -325,13 +331,11 @@ impl GameState {
             .player_index(name)
             .ok_or_else(|| TransitionError::UnknownPlayer(name.to_string()))?;
 
-        let set_id = self.players[idx]
-            .prompt_set_id
-            .ok_or_else(|| TransitionError::NoAssignment(name.to_string()))?;
-        let expected = self
-            .prompt_set(set_id)
-            .map(|s| s.prompts.len())
-            .unwrap_or(0);
+        let player = &self.players[idx];
+        if player.prompt_set_id.is_none() {
+            return Err(TransitionError::NoAssignment(name.to_string()));
+        }
+        let expected = self.assigned_prompts(player).len();
         if items.len() != expected {
             return Err(TransitionError::ResponseCountMismatch {
                 expected,
@@ -362,107 +366,31 @@ impl GameState {
 
     // ----- Collecting -> Performing -------------------------------------------
 
-    fn start_game(&mut self) -> Result<(), TransitionError> {
+    fn start_game(&mut self) -> Result<(CurrentSlide<'_>, Vec<ArchivedEntry>), TransitionError> {
         self.require_phase(Phase::Collecting)?;
         if !self.all_submitted() {
             return Err(TransitionError::NotAllSubmitted);
         }
+        let entries = self.round_entries();
+        let deck = self.performance_deck.insert(PerformanceDeck::new(&entries));
         self.phase = Phase::Performing;
-        self.current_slide = 0;
-        Ok(())
+        Ok((deck.current(), entries))
     }
 
     // ----- carousel control (Performing) --------------------------------------
 
-    fn total_slides(&self) -> usize {
-        self.build_slides().len()
-    }
-
-    fn advance_slide(&mut self) -> Result<usize, TransitionError> {
+    fn navigate(&mut self, movement: SlideMove) -> Result<CurrentSlide<'_>, TransitionError> {
         self.require_phase(Phase::Performing)?;
-        let last = self.total_slides().saturating_sub(1);
-        if self.current_slide < last {
-            self.current_slide += 1;
-        }
-        Ok(self.current_slide)
+        self.performance_deck
+            .as_mut()
+            .expect("a performing round has a finalized deck")
+            .navigate(movement)
     }
 
-    fn prev_slide(&mut self) -> Result<usize, TransitionError> {
-        self.require_phase(Phase::Performing)?;
-        self.current_slide = self.current_slide.saturating_sub(1);
-        Ok(self.current_slide)
-    }
-
-    fn goto_slide(&mut self, index: usize) -> Result<usize, TransitionError> {
-        self.require_phase(Phase::Performing)?;
-        if index >= self.total_slides() {
-            return Err(TransitionError::SlideOutOfRange(index));
-        }
-        self.current_slide = index;
-        Ok(self.current_slide)
-    }
-
-    /// Generate the full ordered slide deck from the current roster + answers.
-    /// Mirrors the original `game.php` carousel: a rules slide, then per player
-    /// a presenter intro, greeting, one slide per prompt, and a sign-off; then
-    /// a credits slide and a trailing blank.
-    fn build_slides(&self) -> Vec<Slide> {
-        let mut slides = vec![Slide::Rules];
-
-        for (i, player) in self.players.iter().enumerate() {
-            let presenter = player.partner.clone().unwrap_or_default();
-            let teleprompter = player.name.clone();
-
-            slides.push(Slide::PresenterIntro {
-                presenter: presenter.clone(),
-                teleprompter,
-                first: i == 0,
-            });
-            slides.push(Slide::Greeting {
-                presenter: presenter.clone(),
-            });
-
-            let prompts = player
-                .prompt_set_id
-                .and_then(|id| self.prompt_set(id))
-                .map(|s| s.prompts.clone())
-                .unwrap_or_default();
-            let responses = player.responses.clone().unwrap_or_default();
-
-            for (j, prompt) in prompts.iter().enumerate() {
-                let response = responses.items.get(j).cloned().unwrap_or_default();
-                slides.push(Slide::Script {
-                    reader: presenter.clone(),
-                    text: format!("{prompt}{response}"),
-                });
-            }
-
-            slides.push(Slide::Signoff {
-                presenter: presenter.clone(),
-                text: responses.signoff.clone(),
-            });
-        }
-
-        slides.push(Slide::Credits);
-        slides.push(Slide::Blank);
-        slides
-    }
-
-    fn slide_at(&self, index: usize) -> Option<Slide> {
-        self.build_slides().into_iter().nth(index)
-    }
-
-    /// The player allowed to advance the *current* slide: the presenter of their
-    /// own segment (intro → greeting → scripts → sign-off). On the opening rules
-    /// slide this is the first presenter, so they can start the show themselves.
-    /// The closing credits / blank slides have no controller (host-only).
-    fn current_controller(&self) -> Option<String> {
-        match self.slide_at(self.current_slide)? {
-            // The first presenter starts the show from the rules slide.
-            Slide::Rules => self
-                .slide_at(self.current_slide + 1)
-                .and_then(|s| slide_controller(&s)),
-            other => slide_controller(&other),
+    fn current_controller(&self) -> Option<&str> {
+        match &self.performance_deck {
+            Some(deck) => deck.current().controller,
+            None => performance_deck::projected_controller(&self.players),
         }
     }
 
@@ -475,17 +403,12 @@ impl GameState {
         self.players
             .iter()
             .map(|p| {
-                let prompts = p
-                    .prompt_set_id
-                    .and_then(|id| self.prompt_set(id))
-                    .map(|s| s.prompts.clone())
-                    .unwrap_or_default();
                 let responses = p.responses.clone().unwrap_or_default();
                 ArchivedEntry {
                     name: p.name.clone(),
                     partner: p.partner.clone(),
                     prompt_set_id: p.prompt_set_id,
-                    prompts,
+                    prompts: self.assigned_prompts(p).to_vec(),
                     responses: responses.items,
                     signoff: responses.signoff,
                 }
@@ -513,19 +436,8 @@ impl GameState {
     /// "delete all" control).
     fn reset(&mut self) {
         self.players.clear();
-        self.current_slide = 0;
+        self.performance_deck = None;
         self.phase = Phase::Lobby;
-    }
-}
-
-/// Who reads/controls a given slide, if anyone (the presenter of that segment).
-fn slide_controller(slide: &Slide) -> Option<String> {
-    match slide {
-        Slide::Script { reader, .. } => Some(reader.clone()),
-        Slide::Greeting { presenter }
-        | Slide::Signoff { presenter, .. }
-        | Slide::PresenterIntro { presenter, .. } => Some(presenter.clone()),
-        Slide::Rules | Slide::Credits | Slide::Blank => None,
     }
 }
 
@@ -586,8 +498,8 @@ fn join(
 
     // Reconnecting (or joining) mid-performance: send the current slide so the
     // client can render the stage immediately, not just on the next move.
-    if state.phase == Phase::Performing {
-        direct.push(slide_changed(state));
+    if let (Phase::Performing, Some(deck)) = (state.phase, &state.performance_deck) {
+        direct.push(slide_changed(deck.current()));
     }
 
     // If a new player just appeared on the roster, let everyone (host/display) see it.
@@ -628,28 +540,25 @@ fn may_control(state: &GameState, role: Role, name: Option<&str>) -> bool {
     if role.is_host() {
         return true;
     }
-    if role == Role::Player {
-        if let (Some(n), Some(controller)) = (name, state.current_controller()) {
-            return n == controller;
-        }
-    }
-    false
+    role == Role::Player && name.is_some() && name == state.current_controller()
 }
 
 /// Run a carousel move (host or the current reader), broadcasting the change.
-fn control_slide<F>(state: &mut GameState, role: Role, name: Option<&str>, f: F) -> Reaction
-where
-    F: FnOnce(&mut GameState) -> Result<usize, TransitionError>,
-{
+fn control_slide(
+    state: &mut GameState,
+    role: Role,
+    name: Option<&str>,
+    movement: SlideMove,
+) -> Reaction {
     if !may_control(state, role, name) {
         return Reaction::direct_only(ServerMsg::Error {
             code: ErrorCode::Forbidden,
             message: "only the host or the current reader can move the carousel".into(),
         });
     }
-    match f(state) {
-        Ok(_) => Reaction {
-            broadcasts: vec![slide_changed(state), room_state(state)],
+    match state.navigate(movement) {
+        Ok(current) => Reaction {
+            broadcasts: vec![slide_changed(current), room_state(state)],
             direct: vec![],
             effects: vec![],
         },
@@ -713,12 +622,27 @@ fn statuses(state: &GameState) -> Vec<PlayerStatus> {
 }
 
 fn snapshot(state: &GameState) -> RoomSnapshot {
+    let (current_slide, total_slides) = match &state.performance_deck {
+        Some(deck) => {
+            let current = deck.current();
+            (current.index, current.total)
+        }
+        None => (
+            0,
+            performance_deck::projected_length(
+                state
+                    .players
+                    .iter()
+                    .map(|player| state.assigned_prompts(player).len()),
+            ),
+        ),
+    };
     RoomSnapshot {
         code: state.code.clone(),
         phase: state.phase,
         players: statuses(state),
-        current_slide: state.current_slide,
-        total_slides: state.total_slides(),
+        current_slide,
+        total_slides,
     }
 }
 
@@ -736,12 +660,12 @@ fn progress(state: &GameState) -> ServerMsg {
     }
 }
 
-fn slide_changed(state: &GameState) -> ServerMsg {
+fn slide_changed(current: CurrentSlide<'_>) -> ServerMsg {
     ServerMsg::SlideChanged {
-        index: state.current_slide,
-        total_slides: state.total_slides(),
-        slide: state.slide_at(state.current_slide).unwrap_or(Slide::Blank),
-        controller: state.current_controller(),
+        index: current.index,
+        total_slides: current.total,
+        slide: current.slide.clone(),
+        controller: current.controller.map(str::to_owned),
     }
 }
 
@@ -749,11 +673,7 @@ fn slide_changed(state: &GameState) -> ServerMsg {
 fn assignment(state: &GameState, name: &str) -> Option<ServerMsg> {
     let player = state.players.iter().find(|p| p.name == name)?;
     let partner = player.partner.clone()?;
-    let prompts = player
-        .prompt_set_id
-        .and_then(|id| state.prompt_set(id))
-        .map(|s| s.prompts.clone())
-        .unwrap_or_default();
+    let prompts = state.assigned_prompts(player).to_vec();
     Some(ServerMsg::Assignment { partner, prompts })
 }
 
