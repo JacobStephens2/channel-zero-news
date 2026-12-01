@@ -76,12 +76,12 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientAddress {
     }
 }
 
-/// The last entry of the last `X-Forwarded-For` line, the one the local Apache
+/// The last entry of the first `X-Forwarded-For` line, the one the local Apache
 /// appended, when it is an IP address. Only that entry's bytes are decoded:
 /// Apache forwards the client's own entries unchanged, non-ASCII bytes
 /// included, so they must not decide whether the line parses.
 fn rightmost_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
-    let line = headers.get_all("x-forwarded-for").iter().next_back()?;
+    let line = headers.get_all("x-forwarded-for").iter().next()?;
     let entry = line.as_bytes().rsplit(|&byte| byte == b',').next()?;
     std::str::from_utf8(entry).ok()?.trim().parse().ok()
 }
@@ -121,8 +121,8 @@ mod tests {
 
     #[test]
     fn from_the_local_apache_the_key_is_the_rightmost_forwarded_entry_not_a_client_supplied_one() {
-        let mut separate_lines = forwarded_for("198.51.100.9");
-        separate_lines.append("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        let mut separate_lines = forwarded_for("198.51.100.9, 203.0.113.7");
+        separate_lines.append("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
         let mut obs_text = HeaderMap::new();
         obs_text.insert(
             "x-forwarded-for",
