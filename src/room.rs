@@ -21,14 +21,17 @@
 
 use std::future::Future;
 
+use futures_util::future::BoxFuture;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 
-use crate::db::Db;
 use crate::direct::DirectSender;
 use crate::protocol::{ClientMsg, Role, ServerMsg};
 use crate::room_game::{Effect, RoomGame};
 use crate::state::PromptSet;
+
+#[cfg(test)]
+mod durable_effect_tests;
 
 /// Capacity of a room's command queue.
 const COMMAND_QUEUE: usize = 64;
@@ -89,15 +92,21 @@ impl RoomHandle {
     }
 }
 
-/// Spawn a room actor and return a handle to it. `db` is `None` in tests and
-/// no-database runs, in which case durable effects are simply skipped.
+/// Best-effort durable writes for one room. The actor can stop waiting by
+/// dropping the returned future.
+pub(crate) trait DurableEffectWriter: Send {
+    fn write<'a>(&'a mut self, room_code: &'a str, effect: Effect) -> BoxFuture<'a, ()>;
+}
+
+/// Spawn a room actor and return a handle to it. Without a writer the actor
+/// skips durable effects.
 /// Resolving `stop` ends the actor and drops queued commands and pending effects.
 /// `activity_tx` publishes state changes before their broadcasts are enqueued.
 pub(crate) fn spawn_room(
     code: impl Into<String>,
     prompt_sets: Vec<PromptSet>,
     host_token: impl Into<String>,
-    db: Option<Db>,
+    writer: Option<Box<dyn DurableEffectWriter>>,
     activity_tx: watch::Sender<Instant>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> RoomHandle {
@@ -113,7 +122,7 @@ pub(crate) fn spawn_room(
         cmd_rx,
         events_tx.clone(),
         activity_tx,
-        db,
+        writer,
         stop,
     ));
 
@@ -131,7 +140,7 @@ async fn run(
     mut cmd_rx: mpsc::Receiver<Command>,
     events_tx: broadcast::Sender<ServerMsg>,
     activity_tx: watch::Sender<Instant>,
-    db: Option<Db>,
+    mut writer: Option<Box<dyn DurableEffectWriter>>,
     stop: impl Future<Output = ()>,
 ) {
     tokio::pin!(stop);
@@ -166,31 +175,16 @@ async fn run(
                 snapshot_complete: snapshot && index + 1 == reply_count,
             });
         }
-        for effect in reaction.effects {
-            // A stalled write cannot keep a removed actor or its sockets alive.
-            tokio::select! {
-                biased;
-                () = &mut stop => break 'commands,
-                () = run_effect(&db, &code, effect) => {}
+        if let Some(writer) = &mut writer {
+            for effect in reaction.effects {
+                // A stalled write cannot keep a removed actor or its sockets alive.
+                tokio::select! {
+                    biased;
+                    () = &mut stop => break 'commands,
+                    () = writer.write(&code, effect) => {}
+                }
             }
         }
     }
     tracing::debug!(room = %code, "room actor stopped");
-}
-
-/// Execute a durable effect. Best-effort: failures are logged, never fatal to
-/// the in-memory game.
-async fn run_effect(db: &Option<Db>, code: &str, effect: Effect) {
-    let Some(db) = db else { return };
-    match effect {
-        Effect::SaveFinalResponses(entries) => {
-            if let Err(e) = db.save_final_responses(code, &entries).await {
-                tracing::error!(room = %code, error = %e, "failed to persist final responses");
-            }
-        }
-        Effect::ArchiveRound(entries) => match db.archive_round(code, &entries).await {
-            Ok(batch) => tracing::info!(room = %code, batch = %batch, "archived round"),
-            Err(e) => tracing::error!(room = %code, error = %e, "failed to archive round"),
-        },
-    }
 }

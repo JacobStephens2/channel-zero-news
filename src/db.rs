@@ -7,10 +7,13 @@
 //! * each room's finalized responses (written when a game starts), and
 //! * the append-only archive of past rounds (written on archive).
 
+use futures_util::future::BoxFuture;
 use rand::Rng;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
 
+use crate::room::DurableEffectWriter;
+use crate::room_game::Effect;
 use crate::state::{ArchivedEntry, PromptSet};
 
 /// A cheap-to-clone handle to the connection pool.
@@ -129,89 +132,26 @@ impl Db {
     }
 }
 
+impl DurableEffectWriter for Db {
+    fn write<'a>(&'a mut self, code: &'a str, effect: Effect) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            match effect {
+                Effect::SaveFinalResponses(entries) => {
+                    if let Err(e) = self.save_final_responses(code, &entries).await {
+                        tracing::error!(room = %code, error = %e, "failed to persist final responses");
+                    }
+                }
+                Effect::ArchiveRound(entries) => match self.archive_round(code, &entries).await {
+                    Ok(batch) => tracing::info!(room = %code, batch = %batch, "archived round"),
+                    Err(e) => tracing::error!(room = %code, error = %e, "failed to archive round"),
+                },
+            }
+        })
+    }
+}
+
 fn random_batch_id() -> String {
     let mut rng = rand::thread_rng();
     let bytes: [u8; 16] = rng.gen();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[cfg(test)]
-mod removal_regression {
-    use super::*;
-    use crate::client_address::ClientAddress;
-    use crate::direct;
-    use crate::protocol::{ClientMsg, Role};
-    use crate::registry::Registry;
-    use crate::room::Command;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn removing_room_cancels_a_blocked_database_effect() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(Duration::from_secs(60))
-            .connect_lazy(&format!(
-                "postgres://review:review@{}/review?sslmode=disable",
-                listener.local_addr().unwrap()
-            ))
-            .unwrap();
-        let registry = Registry::new();
-        let room = registry
-            .create_room(
-                ClientAddress::NO_PEER,
-                vec![PromptSet {
-                    id: 1,
-                    name: "Review".into(),
-                    author: "Review".into(),
-                    prompts: vec![],
-                }],
-                Some(Db { pool }),
-            )
-            .await
-            .unwrap();
-        let (handle, socket) = registry.open_socket(&room.code).await.unwrap();
-        socket.host_joined();
-        let (direct, _replies) = direct::channel();
-        for (intent, role, name) in [
-            (
-                ClientMsg::AddPlayer { name: "Ann".into() },
-                Role::Host,
-                None,
-            ),
-            (ClientMsg::StartCollecting, Role::Host, None),
-            (
-                ClientMsg::SubmitResponses {
-                    responses: vec![],
-                    signoff: "s".into(),
-                },
-                Role::Player,
-                Some("Ann".to_string()),
-            ),
-            (ClientMsg::StartGame, Role::Host, None),
-        ] {
-            handle
-                .dispatch(Command {
-                    intent,
-                    role,
-                    name,
-                    direct: direct.clone(),
-                })
-                .await
-                .unwrap();
-        }
-        // SQLx is now inside the effect, waiting for PostgreSQL's startup reply.
-        let (_unanswered_database_connection, _) =
-            tokio::time::timeout(Duration::from_secs(2), listener.accept())
-                .await
-                .expect("StartGame never reached persistence")
-                .unwrap();
-        assert!(registry.remove(&room.code).await);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(250), handle.closed())
-                .await
-                .is_ok(),
-            "a removed actor is still awaiting its database effect"
-        );
-    }
 }

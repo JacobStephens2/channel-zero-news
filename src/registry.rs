@@ -43,7 +43,7 @@ use tokio::time::{sleep_until, Instant};
 
 use crate::client_address::ClientAddress;
 use crate::db::Db;
-use crate::room::{spawn_room, RoomHandle};
+use crate::room::{spawn_room, DurableEffectWriter, RoomHandle};
 use crate::state::PromptSet;
 
 /// Characters used for join codes: unambiguous uppercase letters/digits.
@@ -208,9 +208,8 @@ impl Registry {
     }
 
     /// Create a room for `creator` with the given prompt-set catalog and start
-    /// its actor. Generates a unique join code and a secret host token. `db` is
-    /// handed to the room actor for durable effects (`None` to disable
-    /// persistence).
+    /// its actor. Generates a unique join code and a secret host token. `db`
+    /// backs the actor's durable writes (`None` to disable persistence).
     ///
     /// Retains nothing when the live-room cap is already met, when `creator`
     /// already has [`MAX_ROOMS_PER_CLIENT`] live rooms, or when no free join
@@ -225,7 +224,18 @@ impl Registry {
         prompt_sets: Vec<PromptSet>,
         db: Option<Db>,
     ) -> Result<NewRoom, CreateRoomError> {
-        self.create_room_drawing(creator, prompt_sets, db, random_code)
+        let writer = db.map(|db| Box::new(db) as Box<dyn DurableEffectWriter>);
+        self.create_room_with_writer(creator, prompt_sets, writer)
+            .await
+    }
+
+    pub(crate) async fn create_room_with_writer(
+        self: &Arc<Self>,
+        creator: ClientAddress,
+        prompt_sets: Vec<PromptSet>,
+        writer: Option<Box<dyn DurableEffectWriter>>,
+    ) -> Result<NewRoom, CreateRoomError> {
+        self.create_room_drawing(creator, prompt_sets, writer, random_code)
             .await
     }
 
@@ -233,7 +243,7 @@ impl Registry {
         self: &Arc<Self>,
         creator: ClientAddress,
         prompt_sets: Vec<PromptSet>,
-        db: Option<Db>,
+        writer: Option<Box<dyn DurableEffectWriter>>,
         mut draw: impl FnMut() -> String,
     ) -> Result<NewRoom, CreateRoomError> {
         let (room, host_token, socket_changes, activity) = {
@@ -258,7 +268,7 @@ impl Registry {
                 code.clone(),
                 prompt_sets,
                 host_token.clone(),
-                db,
+                writer,
                 publish_activity,
                 async move {
                     // Resolves with an error once the entry drops `stop`.

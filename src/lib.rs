@@ -16,3 +16,10 @@ pub mod room_game;
 pub mod routes;
 pub mod state;
 pub mod ws;
+
+#[cfg(test)]
+extern crate self as channel_zero;
+#[cfg(test)]
+#[path = "../tests/common/connection.rs"]
+#[allow(dead_code)]
+mod test_connection;
