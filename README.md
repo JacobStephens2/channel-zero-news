@@ -186,7 +186,7 @@ message.
 cp .env.example .env          # set DATABASE_URL
 cargo test                    # unit + in-memory WS e2e
 set -a; . ./.env; set +a
-cargo test --test persistence --test removal_during_persistence # DB-backed tests (skipped if no DATABASE_URL)
+cargo test --locked --test persistence # DB-backed test (skipped if no DATABASE_URL)
 cargo run                     # serves on 0.0.0.0:3471
 ```
 
@@ -233,9 +233,11 @@ gated server-event sink, so tests can queue room mutations while a specific
 write is pending and verify snapshots, replay, overflow isolation and guard
 release through the interface. `tests/persistence.rs` uses admitted host/player
 connections too; its Ping/Pong barrier still waits for earlier actor commands
-and their ordered durable effects. `tests/room_game.rs` replaces the former
-state-transition and reducer suites: deterministic traces construct fixtures
-through `RoomGame` commands and observe returned reactions or later join
+and their ordered durable effects. The actor's library tests use the same
+controlled adapters and a gated writer to verify round delivery, the Pong
+barrier, and removal while a durable write is pending. `tests/room_game.rs`
+replaces the former state-transition and reducer suites: deterministic traces
+construct fixtures through `RoomGame` commands and observe returned reactions or later join
 replays, using the same interface as the real actor. These tests cover roster
 limits, authorization and validation precedence, assignments, all round phases,
 ordered/routed events, full slide content/navigation and owned effect snapshots.
