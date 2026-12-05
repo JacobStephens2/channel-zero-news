@@ -107,11 +107,11 @@ async fn expect_performance(connection: &mut Connection) {
     ));
 }
 
-async fn expect_no_write(connection: &mut Connection) {
+async fn expect_no_outgoing_message(connection: &mut Connection) {
     // The tests use paused time. Ready input and output can run before this
     // deadline advances, even though the writer's release gate stays closed.
-    let next_write = tokio::time::timeout(Duration::from_millis(1), connection.blocked()).await;
-    if let Ok(message) = next_write {
+    let next_message = tokio::time::timeout(Duration::from_millis(1), connection.blocked()).await;
+    if let Ok(message) = next_message {
         panic!("unexpected message while the writer is gated: {message:?}");
     }
 }
@@ -140,7 +140,7 @@ async fn round_broadcasts_arrive_before_writes_complete_and_pong_follows_both() 
 
     host.send(ClientMsg::ArchiveRound).await;
     host.send(ClientMsg::Ping).await;
-    expect_no_write(&mut host).await;
+    expect_no_outgoing_message(&mut host).await;
     assert!(matches!(
         writes.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -157,7 +157,7 @@ async fn round_broadcasts_arrive_before_writes_complete_and_pong_follows_both() 
             ServerMsg::RoomState { room } if room.phase == Phase::Archived
         ));
     }
-    expect_no_write(&mut host).await;
+    expect_no_outgoing_message(&mut host).await;
     archive.release.send(()).unwrap();
     bounded(archive.completion).await.unwrap();
     assert_eq!(host.recv().await, ServerMsg::Pong);
@@ -177,7 +177,7 @@ async fn removal_drops_pending_write_and_ends_admitted_connections() {
     }
     host.send(ClientMsg::ArchiveRound).await;
     host.send(ClientMsg::Ping).await;
-    expect_no_write(&mut host).await;
+    expect_no_outgoing_message(&mut host).await;
 
     assert!(registry.remove(&room.code).await);
     assert!(bounded(save.completion).await.is_err());
