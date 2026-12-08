@@ -20,7 +20,9 @@ const REMOVAL_WRITE_GRACE: Duration = Duration::from_secs(1);
 /// non-text frames end initial admission and are ignored after admission.
 pub enum Incoming {
     Intent(ClientMsg),
-    MalformedText(String),
+    /// Text that did not parse. Carries no parser detail, so none can reach
+    /// the fixed parse-error reply.
+    MalformedText,
     NonText,
 }
 
@@ -47,7 +49,7 @@ where
     futures_util::pin_mut!(incoming, outgoing);
     let join = match incoming.next().await {
         Some(Ok(Incoming::Intent(join @ ClientMsg::JoinRoom { .. }))) => join,
-        Some(Ok(Incoming::Intent(_) | Incoming::MalformedText(_))) => {
+        Some(Ok(Incoming::Intent(_) | Incoming::MalformedText)) => {
             let _ = outgoing
                 .send(error(
                     ErrorCode::NotJoined,
@@ -175,9 +177,9 @@ async fn forward_input<I, E>(
                     return;
                 }
             }
-            Incoming::MalformedText(reason) => direct.send(Delivery::ordinary(error(
+            Incoming::MalformedText => direct.send(Delivery::ordinary(error(
                 ErrorCode::BadRequest,
-                format!("could not parse message: {reason}"),
+                "could not parse message",
             ))),
             Incoming::NonText => {}
         }

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use channel_zero::app::{build_router, AppState};
-use channel_zero::protocol::{ClientMsg, Role, ServerMsg};
+use channel_zero::protocol::{ClientMsg, ErrorCode, Role, ServerMsg};
 use channel_zero::state::{Phase, PromptSet, Slide, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_PLAYERS};
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::Instant;
@@ -466,4 +466,93 @@ async fn a_socket_that_stops_reading_is_closed_while_the_room_serves_others() {
     recv_until(&mut host, |m| matches!(m, ServerMsg::Pong)).await;
     let mut display = join(&addr, &display_join).await;
     recv_until(&mut display, is_full_roster).await;
+}
+
+/// Reads until the socket closes, failing if a `Pong` arrives first: an
+/// oversized ping must be dropped unanswered, not parsed and answered.
+async fn closed_without_pong(ws: &mut common::Ws) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let frame = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .expect("oversized input left the socket open");
+        match frame {
+            Some(Ok(Message::Text(text))) => {
+                let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+                assert!(
+                    !matches!(msg, ServerMsg::Pong),
+                    "oversized ping was answered"
+                );
+            }
+            Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn websocket_caps_input_at_64_kib_and_replies_with_a_fixed_parse_error() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        coding::{Data, OpCode},
+        Frame,
+    };
+
+    let addr = spawn_server().await;
+    let (code, _) = create_room(&addr).await;
+    let display_join = ClientMsg::JoinRoom {
+        code,
+        role: Role::Display,
+        name: None,
+        token: None,
+    };
+
+    // A parse error after admission gets one fixed reply. Serde's own error
+    // text would name the rejected variant and list the expected intents, so
+    // the exact reply must be the fixed message and nothing else.
+    let mut ws = join(&addr, &display_join).await;
+    ws.send(Message::Text(r#"{"type":"leak_probe"}"#.into()))
+        .await
+        .unwrap();
+    let err = recv_until(&mut ws, |m| matches!(m, ServerMsg::Error { .. })).await;
+    assert_eq!(
+        err,
+        ServerMsg::Error {
+            code: ErrorCode::BadRequest,
+            message: "could not parse message".into(),
+        }
+    );
+
+    // A valid intent padded with trailing spaces to exactly 64 KiB is still
+    // accepted, so the cap is a maximum, not an approximation of one.
+    let ping = r#"{"type":"ping"}"#;
+    let at_limit = format!("{ping}{}", " ".repeat(64 * 1024 - ping.len()));
+    assert_eq!(at_limit.len(), 64 * 1024);
+    ws.send(Message::Text(at_limit)).await.unwrap();
+    recv_until(&mut ws, |m| matches!(m, ServerMsg::Pong)).await;
+
+    // One byte over the cap in a single frame closes the socket unanswered.
+    let over_limit = format!("{ping}{}", " ".repeat(64 * 1024 + 1 - ping.len()));
+    ws.send(Message::Text(over_limit.clone())).await.unwrap();
+    closed_without_pong(&mut ws).await;
+
+    // The message cap also stops a fragmented message whose frames are each
+    // under the cap but whose assembled message is over it.
+    let mut ws = join(&addr, &display_join).await;
+    let payload = over_limit.into_bytes();
+    let split = payload.len() / 2;
+    ws.send(Message::Frame(Frame::message(
+        payload[..split].to_vec(),
+        OpCode::Data(Data::Text),
+        false,
+    )))
+    .await
+    .unwrap();
+    ws.send(Message::Frame(Frame::message(
+        payload[split..].to_vec(),
+        OpCode::Data(Data::Continue),
+        true,
+    )))
+    .await
+    .unwrap();
+    closed_without_pong(&mut ws).await;
 }

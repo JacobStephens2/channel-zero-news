@@ -59,10 +59,7 @@ async fn admission_preserves_first_frame_distinctions_and_terminates_rejections(
     let (registry, room) = room().await;
     for (frame, expected) in [
         (Incoming::NonText, None),
-        (
-            Incoming::MalformedText("invalid JSON".into()),
-            Some(ErrorCode::NotJoined),
-        ),
+        (Incoming::MalformedText, Some(ErrorCode::NotJoined)),
         (
             Incoming::Intent(ClientMsg::Ping),
             Some(ErrorCode::NotJoined),
@@ -207,15 +204,11 @@ async fn replay_discards_old_backlog_and_finishes_prefix_before_new_broadcasts()
     assert_eq!(display.blocked().await, ServerMsg::Pong);
     host.send(ClientMsg::AddPlayer { name: "Ann".into() }).await;
     host.barrier().await;
-    display
-        .frame(Incoming::MalformedText("before replay".into()))
-        .await;
+    display.frame(Incoming::MalformedText).await;
     display.send(join(&room, Role::Display, None)).await;
     // A later input parse error proves the replay was forwarded before release:
     // errors are direct and keep their position relative to queued snapshots.
-    display
-        .frame(Incoming::MalformedText("after replay".into()))
-        .await;
+    display.frame(Incoming::MalformedText).await;
     host.send(ClientMsg::AddPlayer { name: "Bo".into() }).await;
     host.barrier().await;
     display.release(true).await;
@@ -306,7 +299,7 @@ async fn parser_overflow_does_not_drain_queued_replies_into_ready_output() {
         Role::Display,
         None,
     ))))
-    .chain((0..33).map(|_| Ok(Incoming::MalformedText("invalid".into()))));
+    .chain((0..33).map(|_| Ok(Incoming::MalformedText)));
     let incoming = stream::iter(frames).chain(stream::pending());
     let mut delivered = Vec::new();
     let outgoing = sink::unfold(&mut delivered, |messages, message| async {
@@ -528,9 +521,7 @@ async fn concurrent_parser_errors_do_not_end_replay_prefixes() {
     let mut display = Connection::admit(&registry, join(&room, Role::Display, None)).await;
     for i in 0..32 {
         display.send(join(&room, Role::Display, None)).await;
-        display
-            .frame(Incoming::MalformedText("interleaved".into()))
-            .await;
+        display.frame(Incoming::MalformedText).await;
         host.send(ClientMsg::AddPlayer {
             name: format!("Player {i}"),
         })

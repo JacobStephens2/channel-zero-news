@@ -11,8 +11,14 @@ use crate::app::AppState;
 use crate::connection::{self, Incoming};
 use crate::protocol::{ClientMsg, ServerMsg};
 
+/// Largest WebSocket message or single frame a client may send. Intents are
+/// small JSON objects; anything larger is dropped by closing the socket.
+const MAX_INPUT_SIZE: usize = 64 * 1024;
+
 pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_INPUT_SIZE)
+        .max_frame_size(MAX_INPUT_SIZE)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState) {
@@ -23,7 +29,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             frame.map(|frame| match frame {
                 Message::Text(text) => match serde_json::from_str::<ClientMsg>(&text) {
                     Ok(intent) => Incoming::Intent(intent),
-                    Err(error) => Incoming::MalformedText(error.to_string()),
+                    Err(_) => Incoming::MalformedText,
                 },
                 _ => Incoming::NonText,
             })
