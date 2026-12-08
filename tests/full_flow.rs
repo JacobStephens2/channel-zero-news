@@ -10,6 +10,7 @@ use std::time::Duration;
 use channel_zero::app::{build_router, AppState};
 use channel_zero::protocol::{ClientMsg, ErrorCode, Role, ServerMsg};
 use channel_zero::state::{Phase, PromptSet, Slide, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_PLAYERS};
+use channel_zero::ws::MAX_INPUT_SIZE;
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -524,14 +525,15 @@ async fn websocket_caps_input_at_64_kib_and_replies_with_a_fixed_parse_error() {
 
     // A valid intent padded with trailing spaces to exactly 64 KiB is still
     // accepted, so the cap is a maximum, not an approximation of one.
+    assert_eq!(MAX_INPUT_SIZE, 64 * 1024);
     let ping = r#"{"type":"ping"}"#;
-    let at_limit = format!("{ping}{}", " ".repeat(64 * 1024 - ping.len()));
-    assert_eq!(at_limit.len(), 64 * 1024);
+    let at_limit = format!("{ping}{}", " ".repeat(MAX_INPUT_SIZE - ping.len()));
+    assert_eq!(at_limit.len(), MAX_INPUT_SIZE);
     ws.send(Message::Text(at_limit)).await.unwrap();
     recv_until(&mut ws, |m| matches!(m, ServerMsg::Pong)).await;
 
     // One byte over the cap in a single frame closes the socket unanswered.
-    let over_limit = format!("{ping}{}", " ".repeat(64 * 1024 + 1 - ping.len()));
+    let over_limit = format!("{ping}{}", " ".repeat(MAX_INPUT_SIZE + 1 - ping.len()));
     ws.send(Message::Text(over_limit.clone())).await.unwrap();
     closed_without_pong(&mut ws).await;
 

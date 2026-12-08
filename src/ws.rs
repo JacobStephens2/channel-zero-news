@@ -13,7 +13,7 @@ use crate::protocol::{ClientMsg, ServerMsg};
 
 /// Largest WebSocket message or single frame a client may send. Intents are
 /// small JSON objects; anything larger is dropped by closing the socket.
-const MAX_INPUT_SIZE: usize = 64 * 1024;
+pub const MAX_INPUT_SIZE: usize = 64 * 1024;
 
 pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.max_message_size(MAX_INPUT_SIZE)
