@@ -27,23 +27,73 @@ pub enum Effect {
     ArchiveRound(Vec<ArchivedEntry>),
 }
 
+/// The originating connection's part of a reaction.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirectReply {
+    Ordinary(Vec<ServerMsg>),
+    JoinAccepted(Box<AcceptedJoin>),
+    JoinRejected(IntentRejection),
+}
+
+impl Default for DirectReply {
+    fn default() -> Self {
+        Self::Ordinary(Vec::new())
+    }
+}
+
+/// An acknowledged identity and its ordered post-acknowledgement events.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AcceptedJoin {
+    pub identity: AcknowledgedIdentity,
+    /// Room state followed by submission progress at the time of acceptance.
+    pub snapshot: [ServerMsg; 2],
+    /// The player's assignment while collecting, or the slide while performing.
+    pub final_event: Option<ServerMsg>,
+}
+
+/// The role and optional name confirmed by Room game on acceptance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcknowledgedIdentity {
+    pub role: Role,
+    pub name: Option<String>,
+}
+
+/// The error details returned when Room game rejects an intent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IntentRejection {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl From<IntentRejection> for ServerMsg {
+    fn from(IntentRejection { code, message }: IntentRejection) -> Self {
+        Self::Error { code, message }
+    }
+}
+
 /// The set of messages and effects a single command produces.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Reaction {
     /// Fanned out to every subscriber of the room.
     pub broadcasts: Vec<ServerMsg>,
     /// Sent only to the originating connection.
-    pub direct: Vec<ServerMsg>,
+    pub direct: DirectReply,
     /// Durable side effects to run against the database.
     pub effects: Vec<Effect>,
 }
 
 impl Reaction {
     fn direct_only(msg: ServerMsg) -> Self {
-        Reaction {
-            broadcasts: vec![],
-            direct: vec![msg],
-            effects: vec![],
+        Self {
+            direct: DirectReply::Ordinary(vec![msg]),
+            ..Self::default()
+        }
+    }
+
+    fn join_rejected(rejection: IntentRejection) -> Self {
+        Self {
+            direct: DirectReply::JoinRejected(rejection),
+            ..Self::default()
         }
     }
 }
@@ -111,11 +161,11 @@ impl RoomGame {
                             slide_changed(current),
                             room_state(state),
                         ],
-                        direct: vec![],
                         // The round's responses are now final — persist them.
                         effects: vec![Effect::SaveFinalResponses(entries)],
+                        ..Reaction::default()
                     },
-                    Err(e) => Reaction::direct_only(transition_error(e)),
+                    Err(e) => Reaction::direct_only(transition_error(e).into()),
                 },
             },
 
@@ -132,10 +182,10 @@ impl RoomGame {
                 Ok(()) => match state.archive_round() {
                     Ok(entries) => Reaction {
                         broadcasts: vec![room_state(state)],
-                        direct: vec![],
                         effects: vec![Effect::ArchiveRound(entries)],
+                        ..Reaction::default()
                     },
-                    Err(e) => Reaction::direct_only(transition_error(e)),
+                    Err(e) => Reaction::direct_only(transition_error(e).into()),
                 },
             },
 
@@ -441,9 +491,8 @@ impl GameState {
     }
 }
 
-/// Handle a join: validate the host token, self-register an unknown player, and
-/// send the new connection its initial state (and, for a player, their
-/// assignment) directly.
+/// Validate a join, self-register a new lobby player, and capture the snapshot
+/// for an accepted connection.
 fn join(
     state: &mut GameState,
     host_token: &str,
@@ -452,7 +501,7 @@ fn join(
     token: Option<String>,
 ) -> Reaction {
     if requested.is_host() && token.as_deref() != Some(host_token) {
-        return Reaction::direct_only(ServerMsg::Error {
+        return Reaction::join_rejected(IntentRejection {
             code: ErrorCode::Forbidden,
             message: "invalid or missing host token".into(),
         });
@@ -472,47 +521,42 @@ fn join(
             if !on_roster && state.phase == Phase::Lobby {
                 match state.add_player(n) {
                     Ok(()) => self_added = true,
-                    Err(e) => return Reaction::direct_only(transition_error(e)),
+                    Err(e) => return Reaction::join_rejected(transition_error(e)),
                 }
             }
         }
     }
 
-    let mut direct = vec![
-        ServerMsg::Joined {
-            role: requested,
-            name: join_name.clone(),
-        },
-        room_state(state),
-        progress(state),
-    ];
-
-    // While collecting, a player gets their partner + prompts to fill in.
-    if requested == Role::Player && state.phase == Phase::Collecting {
-        if let Some(n) = join_name.as_deref() {
-            if let Some(assignment) = assignment(state, n) {
-                direct.push(assignment);
-            }
+    let snapshot = [room_state(state), progress(state)];
+    let final_event = match (state.phase, requested) {
+        (Phase::Collecting, Role::Player) => {
+            join_name.as_deref().and_then(|n| assignment(state, n))
         }
-    }
-
-    // Reconnecting (or joining) mid-performance: send the current slide so the
-    // client can render the stage immediately, not just on the next move.
-    if let (Phase::Performing, Some(deck)) = (state.phase, &state.performance_deck) {
-        direct.push(slide_changed(deck.current()));
-    }
+        (Phase::Performing, _) => state
+            .performance_deck
+            .as_ref()
+            .map(|deck| slide_changed(deck.current())),
+        _ => None,
+    };
 
     // If a new player just appeared on the roster, let everyone (host/display) see it.
     let broadcasts = if self_added {
-        vec![room_state(state), progress(state)]
+        snapshot.to_vec()
     } else {
         vec![]
     };
 
     Reaction {
         broadcasts,
-        direct,
-        effects: vec![],
+        direct: DirectReply::JoinAccepted(Box::new(AcceptedJoin {
+            identity: AcknowledgedIdentity {
+                role: requested,
+                name: join_name,
+            },
+            snapshot,
+            final_event,
+        })),
+        ..Reaction::default()
     }
 }
 
@@ -527,10 +571,9 @@ where
     match f(state) {
         Ok(()) => Reaction {
             broadcasts: vec![room_state(state), progress(state)],
-            direct: vec![],
-            effects: vec![],
+            ..Reaction::default()
         },
-        Err(e) => Reaction::direct_only(transition_error(e)),
+        Err(e) => Reaction::direct_only(transition_error(e).into()),
     }
 }
 
@@ -559,10 +602,9 @@ fn control_slide(
     match state.navigate(movement) {
         Ok(current) => Reaction {
             broadcasts: vec![slide_changed(current), room_state(state)],
-            direct: vec![],
-            effects: vec![],
+            ..Reaction::default()
         },
-        Err(e) => Reaction::direct_only(transition_error(e)),
+        Err(e) => Reaction::direct_only(transition_error(e).into()),
     }
 }
 
@@ -588,10 +630,9 @@ fn submit(
     match state.submit_responses(&player_name, responses, signoff) {
         Ok(()) => Reaction {
             broadcasts: vec![progress(state), room_state(state)],
-            direct: vec![],
-            effects: vec![],
+            ..Reaction::default()
         },
-        Err(e) => Reaction::direct_only(transition_error(e)),
+        Err(e) => Reaction::direct_only(transition_error(e).into()),
     }
 }
 
@@ -677,8 +718,8 @@ fn assignment(state: &GameState, name: &str) -> Option<ServerMsg> {
     Some(ServerMsg::Assignment { partner, prompts })
 }
 
-fn transition_error(e: TransitionError) -> ServerMsg {
-    ServerMsg::Error {
+fn transition_error(e: TransitionError) -> IntentRejection {
+    IntentRejection {
         code: ErrorCode::InvalidTransition,
         message: e.to_string(),
     }

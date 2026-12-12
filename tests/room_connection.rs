@@ -373,11 +373,29 @@ async fn same_identity_replay_acquires_assignment_and_current_performance_slide(
     host.send(ClientMsg::StartGame).await;
     host.until(|m| matches!(m, ServerMsg::GameStarted { .. }))
         .await;
+    let old_slide = host
+        .until(|m| matches!(m, ServerMsg::SlideChanged { index: 0, .. }))
+        .await;
+    ann.until(|m| matches!(m, ServerMsg::RoomState { room } if room.phase == Phase::Performing))
+        .await;
+
     ann.send(join(&room, Role::Player, Some("Ann"))).await;
-    ann.until(|m| matches!(m, ServerMsg::Joined { .. })).await;
-    assert!(
-        matches!(ann.recv().await, ServerMsg::RoomState { room } if room.phase == Phase::Performing)
+    assert_eq!(
+        ann.blocked().await,
+        ServerMsg::Joined {
+            role: Role::Player,
+            name: Some("Ann".into()),
+        }
     );
+    // The host advances while Ann's replay acknowledgement is still in flight.
+    host.send(ClientMsg::AdvanceSlide).await;
+    let new_slide = host
+        .until(|m| matches!(m, ServerMsg::SlideChanged { index: 1, .. }))
+        .await;
+    ann.release(true).await;
+
+    assert!(matches!(ann.recv().await, ServerMsg::RoomState { room }
+            if room.phase == Phase::Performing && room.current_slide == 0));
     assert!(matches!(
         ann.recv().await,
         ServerMsg::SubmissionProgress {
@@ -386,10 +404,8 @@ async fn same_identity_replay_acquires_assignment_and_current_performance_slide(
             ..
         }
     ));
-    assert!(matches!(
-        ann.recv().await,
-        ServerMsg::SlideChanged { index: 0, .. }
-    ));
+    assert_eq!(ann.recv().await, old_slide);
+    assert_eq!(ann.recv().await, new_slide);
     ann.barrier().await;
 }
 

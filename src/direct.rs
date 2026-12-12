@@ -35,8 +35,7 @@ pub(crate) fn channel<T>() -> (DirectSender<T>, DirectReceiver<T>) {
     )
 }
 
-/// The sending half. The connection clones it into every
-/// [`crate::room::Command`] it dispatches.
+/// The sending half shared by actor publication and the connection's input path.
 pub(crate) struct DirectSender<T> {
     tx: mpsc::Sender<T>,
     overflowed: Arc<watch::Sender<bool>>,

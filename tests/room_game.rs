@@ -1,7 +1,9 @@
 //! Deterministic traces through the same pure command interface as the Room actor.
 
 use channel_zero::protocol::{ClientMsg, ErrorCode, PlayerStatus, Role, RoomSnapshot, ServerMsg};
-use channel_zero::room_game::{Effect, Reaction, RoomGame};
+use channel_zero::room_game::{
+    AcceptedJoin, AcknowledgedIdentity, DirectReply, Effect, IntentRejection, Reaction, RoomGame,
+};
 use channel_zero::state::{ArchivedEntry, Phase, PromptSet, Slide};
 
 fn catalog() -> Vec<PromptSet> {
@@ -73,15 +75,20 @@ fn replay(game: &mut RoomGame, role: Role, name: Option<&str>) -> Reaction {
     )
 }
 
-fn join_messages(role: Role, name: Option<&str>, snapshot: &RoomSnapshot) -> Vec<ServerMsg> {
-    vec![
-        ServerMsg::Joined {
+fn accepted_join(
+    role: Role,
+    name: Option<&str>,
+    snapshot: &RoomSnapshot,
+    final_event: Option<ServerMsg>,
+) -> DirectReply {
+    DirectReply::JoinAccepted(Box::new(AcceptedJoin {
+        identity: AcknowledgedIdentity {
             role,
             name: name.map(str::to_owned),
         },
-        state(snapshot),
-        progress(snapshot),
-    ]
+        snapshot: [state(snapshot), progress(snapshot)],
+        final_event,
+    }))
 }
 
 fn expect_replay(
@@ -89,14 +96,12 @@ fn expect_replay(
     role: Role,
     name: Option<&str>,
     snapshot: &RoomSnapshot,
-    tail: Vec<ServerMsg>,
+    final_event: Option<ServerMsg>,
 ) {
-    let mut direct = join_messages(role, name, snapshot);
-    direct.extend(tail);
     assert_eq!(
         replay(game, role, name),
         Reaction {
-            direct,
+            direct: accepted_join(role, name, snapshot, final_event),
             ..Reaction::default()
         }
     );
@@ -125,13 +130,21 @@ fn rejected(
     message: &str,
 ) {
     let before = replay(game, Role::Display, None);
+    let direct = if matches!(&intent, ClientMsg::JoinRoom { .. }) {
+        DirectReply::JoinRejected(IntentRejection {
+            code,
+            message: message.into(),
+        })
+    } else {
+        DirectReply::Ordinary(vec![ServerMsg::Error {
+            code,
+            message: message.into(),
+        }])
+    };
     assert_eq!(
         game.apply(role, name, intent),
         Reaction {
-            direct: vec![ServerMsg::Error {
-                code,
-                message: message.into()
-            }],
+            direct,
             ..Reaction::default()
         }
     );
@@ -151,7 +164,8 @@ fn lobby(names: &[&str]) -> RoomGame {
                 name: (*name).into(),
             },
         );
-        assert!(reaction.direct.is_empty() && reaction.effects.is_empty());
+        assert_eq!(reaction.direct, DirectReply::default());
+        assert!(reaction.effects.is_empty());
         assert!(matches!(
             reaction.broadcasts.as_slice(),
             [
@@ -241,8 +255,8 @@ fn performing() -> RoomGame {
                 slide(0, 12, Slide::Rules, Some("Bo")),
                 state(&snapshot)
             ],
-            direct: vec![],
             effects: vec![Effect::SaveFinalResponses(finalized_entries())],
+            ..Reaction::default()
         }
     );
     game
@@ -255,7 +269,7 @@ fn ping_is_only_a_direct_pong_for_every_trusted_role() {
         assert_eq!(
             game.apply(role, None, ClientMsg::Ping),
             Reaction {
-                direct: vec![ServerMsg::Pong],
+                direct: DirectReply::Ordinary(vec![ServerMsg::Pong]),
                 ..Reaction::default()
             }
         );
@@ -281,7 +295,7 @@ fn host_tokens_are_checked_on_every_join_and_later_authority_uses_trusted_contex
             Role::Host,
             None,
             &room(Phase::Lobby, &[], 0, 3),
-            vec![],
+            None,
         );
     }
     // A previous host join does not elevate a later trusted player context.
@@ -306,14 +320,13 @@ fn roster_commands_preserve_names_order_and_exact_mutation_events() {
     for name in ["", " Ann ", "ann"] {
         // Blank, whitespace and case remain literal identities: no new validation.
         let reaction = replay(&mut game, Role::Player, Some(name));
-        assert_eq!(
-            reaction.direct.first(),
-            Some(&ServerMsg::Joined {
-                role: Role::Player,
-                name: Some(name.into())
-            })
-        );
-        assert_eq!(reaction.broadcasts, reaction.direct[1..]);
+        let DirectReply::JoinAccepted(join) = reaction.direct else {
+            panic!("self-registration failed for {name:?}");
+        };
+        assert_eq!(join.identity.role, Role::Player);
+        assert_eq!(join.identity.name.as_deref(), Some(name));
+        assert_eq!(join.final_event, None);
+        assert_eq!(reaction.broadcasts, join.snapshot);
         assert!(reaction.effects.is_empty());
     }
     let snapshot = room(
@@ -322,7 +335,7 @@ fn roster_commands_preserve_names_order_and_exact_mutation_events() {
         0,
         12,
     );
-    expect_replay(&mut game, Role::Display, None, &snapshot, vec![]);
+    expect_replay(&mut game, Role::Display, None, &snapshot, None);
     rejected(
         &mut game,
         Role::Host,
@@ -369,7 +382,7 @@ fn name_limit_counts_unicode_scalars_for_host_adds_and_self_registration() {
                 replay(&mut game, Role::Player, Some(&name)),
                 Reaction {
                     broadcasts: state_progress(&snapshot),
-                    direct: join_messages(Role::Player, Some(&name), &snapshot),
+                    direct: accepted_join(Role::Player, Some(&name), &snapshot, None),
                     effects: vec![],
                 }
             );
@@ -394,7 +407,7 @@ fn name_limit_counts_unicode_scalars_for_host_adds_and_self_registration() {
             ErrorCode::InvalidTransition,
             "player name is longer than 200 characters",
         );
-        expect_replay(&mut game, Role::Display, None, &snapshot, vec![]);
+        expect_replay(&mut game, Role::Display, None, &snapshot, None);
     }
 }
 
@@ -436,19 +449,18 @@ fn full_roster_rejects_new_names_but_allows_existing_or_missing_join_names() {
         ErrorCode::InvalidTransition,
         "player name is longer than 200 characters",
     );
-    expect_replay(&mut game, Role::Player, Some("p0"), &snapshot, vec![]);
-    expect_replay(&mut game, Role::Player, None, &snapshot, vec![]);
+    expect_replay(&mut game, Role::Player, Some("p0"), &snapshot, None);
+    expect_replay(&mut game, Role::Player, None, &snapshot, None);
     expect_host_mutation(
         &mut game,
         ClientMsg::RemovePlayer { name: "p0".into() },
         &room(Phase::Lobby, &players[1..], 0, 192),
     );
     let reaction = replay(&mut game, Role::Player, Some("replacement"));
-    assert!(reaction
-        .direct
-        .iter()
-        .all(|m| !matches!(m, ServerMsg::Error { .. })));
-    assert_eq!(reaction.broadcasts, reaction.direct[1..]);
+    let DirectReply::JoinAccepted(join) = reaction.direct else {
+        panic!("self-registration failed after removing a player");
+    };
+    assert_eq!(reaction.broadcasts, join.snapshot);
 }
 
 #[test]
@@ -470,7 +482,7 @@ fn assignments_follow_roster_ring_and_catalog_round_robin() {
         Role::Player,
         Some("Ann"),
         &room(Phase::Lobby, &players, 0, 15),
-        vec![],
+        None,
     );
     let snapshot = room(Phase::Collecting, &players, 0, 22);
     expect_host_mutation(&mut game, ClientMsg::StartCollecting, &snapshot);
@@ -486,18 +498,18 @@ fn assignments_follow_roster_ring_and_catalog_round_robin() {
             Role::Player,
             Some(name),
             &snapshot,
-            vec![ServerMsg::Assignment {
+            Some(ServerMsg::Assignment {
                 partner: partner.into(),
                 prompts: prompts.into_iter().map(str::to_owned).collect(),
-            }],
+            }),
         );
     }
     for role in [Role::Host, Role::Display] {
-        expect_replay(&mut game, role, Some("Ann"), &snapshot, vec![]);
+        expect_replay(&mut game, role, Some("Ann"), &snapshot, None);
     }
     let too_long = "é".repeat(201);
     for name in [None, Some("Latecomer"), Some(too_long.as_str())] {
-        expect_replay(&mut game, Role::Player, name, &snapshot, vec![]);
+        expect_replay(&mut game, Role::Player, name, &snapshot, None);
     }
 }
 
@@ -544,7 +556,7 @@ fn zero_prompt_single_player_round_has_self_assignment_and_signoff() {
         replay(&mut game, Role::Player, Some("Solo")),
         Reaction {
             broadcasts: state_progress(&lobby),
-            direct: join_messages(Role::Player, Some("Solo"), &lobby),
+            direct: accepted_join(Role::Player, Some("Solo"), &lobby, None),
             effects: vec![],
         }
     );
@@ -555,10 +567,10 @@ fn zero_prompt_single_player_round_has_self_assignment_and_signoff() {
         Role::Player,
         Some("Solo"),
         &collecting,
-        vec![ServerMsg::Assignment {
+        Some(ServerMsg::Assignment {
             partner: "Solo".into(),
             prompts: vec![],
-        }],
+        }),
     );
     let submitted = room(Phase::Collecting, &[("Solo", true)], 0, 6);
     assert_eq!(
@@ -589,7 +601,7 @@ fn zero_prompt_single_player_round_has_self_assignment_and_signoff() {
             state(&room(Phase::Performing, &[("Solo", true)], 0, 6))
         ]
     );
-    assert!(start.direct.is_empty());
+    assert_eq!(start.direct, DirectReply::default());
     let moved = host(&mut game, ClientMsg::GotoSlide { index: 3 });
     assert_eq!(
         moved.broadcasts,
@@ -606,13 +618,14 @@ fn zero_prompt_single_player_round_has_self_assignment_and_signoff() {
             state(&room(Phase::Performing, &[("Solo", true)], 3, 6))
         ]
     );
-    assert!(moved.direct.is_empty() && moved.effects.is_empty());
+    assert_eq!(moved.direct, DirectReply::default());
+    assert!(moved.effects.is_empty());
     assert_eq!(
         host(&mut game, ClientMsg::ArchiveRound),
         Reaction {
             broadcasts: vec![state(&room(Phase::Archived, &[("Solo", true)], 3, 6))],
-            direct: vec![],
             effects: vec![Effect::ArchiveRound(entries)],
+            ..Reaction::default()
         }
     );
 }
@@ -800,7 +813,7 @@ fn full_round_preserves_deck_replay_archive_and_owned_effect_snapshots() {
             (Role::Player, Some("unknown")),
             (Role::Display, None),
         ] {
-            expect_replay(&mut game, role, name, &snapshot, vec![changed.clone()]);
+            expect_replay(&mut game, role, name, &snapshot, Some(changed.clone()));
         }
     }
     let archived_snapshot = room(Phase::Archived, &[("Ann", true), ("Bo", true)], 11, 12);
@@ -809,12 +822,12 @@ fn full_round_preserves_deck_replay_archive_and_owned_effect_snapshots() {
         archive,
         Reaction {
             broadcasts: vec![state(&archived_snapshot)],
-            direct: vec![],
             effects: vec![Effect::ArchiveRound(finalized_entries())],
+            ..Reaction::default()
         }
     );
     for role in [Role::Host, Role::Player, Role::Display] {
-        expect_replay(&mut game, role, Some("Ann"), &archived_snapshot, vec![]);
+        expect_replay(&mut game, role, Some("Ann"), &archived_snapshot, None);
     }
     expect_host_mutation(
         &mut game,
@@ -826,7 +839,7 @@ fn full_round_preserves_deck_replay_archive_and_owned_effect_snapshots() {
         Role::Display,
         None,
         &room(Phase::Lobby, &[], 0, 3),
-        vec![],
+        None,
     );
     expect_host_mutation(
         &mut game,
@@ -854,7 +867,6 @@ fn full_round_preserves_deck_replay_archive_and_owned_effect_snapshots() {
                 slide(0, 8, Slide::Rules, Some("Cy")),
                 state(&room(Phase::Performing, &[("Cy", true)], 0, 8)),
             ],
-            direct: vec![],
             effects: vec![Effect::SaveFinalResponses(vec![ArchivedEntry {
                 name: "Cy".into(),
                 partner: Some("Cy".into()),
@@ -863,6 +875,7 @@ fn full_round_preserves_deck_replay_archive_and_owned_effect_snapshots() {
                 responses: vec!["comets".into(), "snow".into()],
                 signoff: "until tomorrow".into(),
             }])],
+            ..Reaction::default()
         }
     );
     let second_script = slide(
@@ -892,7 +905,7 @@ fn full_round_preserves_deck_replay_archive_and_owned_effect_snapshots() {
             role,
             name,
             &second_performance,
-            vec![second_script.clone()],
+            Some(second_script.clone()),
         );
     }
     assert_eq!(
@@ -930,7 +943,8 @@ fn navigation_checks_rules_reader_handoff_host_override_and_saturation() {
     );
     for index in 1..=6 {
         let moved = game.apply(Role::Player, Some("Bo"), ClientMsg::AdvanceSlide);
-        assert!(moved.direct.is_empty() && moved.effects.is_empty());
+        assert_eq!(moved.direct, DirectReply::default());
+        assert!(moved.effects.is_empty());
         assert!(
             matches!(&moved.broadcasts[..], [ServerMsg::SlideChanged { index: actual, .. }, ServerMsg::RoomState { room }] if *actual == index && room.current_slide == index)
         );
@@ -1191,7 +1205,7 @@ fn phase_and_authorization_rejections_keep_error_precedence_and_replay() {
                     Role::Display,
                     None,
                     &room(Phase::Archived, &[("Ann", true), ("Bo", true)], 6, 12),
-                    vec![],
+                    None,
                 );
                 host(&mut game, ClientMsg::NewRound);
             }
@@ -1202,7 +1216,7 @@ fn phase_and_authorization_rejections_keep_error_precedence_and_replay() {
         Role::Display,
         None,
         &room(Phase::Lobby, &[], 0, 3),
-        vec![],
+        None,
     );
     rejected(
         &mut game,

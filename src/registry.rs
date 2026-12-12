@@ -900,12 +900,12 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), handle.closed())
             .await
             .expect("room actor was still running after its removal");
-        let (direct, _replies) = crate::direct::channel();
+        let (replies, _receiver) = crate::connection::reply_channel();
         let ping = crate::room::Command {
             intent: crate::protocol::ClientMsg::Ping,
             role: crate::protocol::Role::Display,
             name: None,
-            direct,
+            replies,
         };
         assert!(
             handle.dispatch(ping).await.is_err(),
