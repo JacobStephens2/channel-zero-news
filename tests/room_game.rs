@@ -2,7 +2,7 @@
 
 use channel_zero::protocol::{ClientMsg, ErrorCode, PlayerStatus, Role, RoomSnapshot, ServerMsg};
 use channel_zero::room_game::{
-    AcceptedJoin, DirectReply, Effect, Reaction, RejectedJoin, RoomGame,
+    AcceptedJoin, AcknowledgedIdentity, DirectReply, Effect, IntentRejection, Reaction, RoomGame,
 };
 use channel_zero::state::{ArchivedEntry, Phase, PromptSet, Slide};
 
@@ -82,8 +82,10 @@ fn accepted_join(
     final_event: Option<ServerMsg>,
 ) -> DirectReply {
     DirectReply::JoinAccepted(Box::new(AcceptedJoin {
-        role,
-        name: name.map(str::to_owned),
+        identity: AcknowledgedIdentity {
+            role,
+            name: name.map(str::to_owned),
+        },
         snapshot: [state(snapshot), progress(snapshot)],
         final_event,
     }))
@@ -129,7 +131,7 @@ fn rejected(
 ) {
     let before = replay(game, Role::Display, None);
     let direct = if matches!(&intent, ClientMsg::JoinRoom { .. }) {
-        DirectReply::JoinRejected(RejectedJoin {
+        DirectReply::JoinRejected(IntentRejection {
             code,
             message: message.into(),
         })
@@ -321,8 +323,8 @@ fn roster_commands_preserve_names_order_and_exact_mutation_events() {
         let DirectReply::JoinAccepted(join) = reaction.direct else {
             panic!("self-registration failed for {name:?}");
         };
-        assert_eq!(join.role, Role::Player);
-        assert_eq!(join.name.as_deref(), Some(name));
+        assert_eq!(join.identity.role, Role::Player);
+        assert_eq!(join.identity.name.as_deref(), Some(name));
         assert_eq!(join.final_event, None);
         assert_eq!(reaction.broadcasts, join.snapshot);
         assert!(reaction.effects.is_empty());

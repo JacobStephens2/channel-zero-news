@@ -4,8 +4,8 @@
 use tokio::sync::broadcast;
 
 use crate::direct::{self, DirectReceiver, DirectSender};
-use crate::protocol::{Role, ServerMsg};
-use crate::room_game::{AcceptedJoin, DirectReply, RejectedJoin};
+use crate::protocol::ServerMsg;
+use crate::room_game::{AcceptedJoin, AcknowledgedIdentity, DirectReply};
 
 pub(crate) type ReplyReceiver = DirectReceiver<Reply>;
 
@@ -27,20 +27,17 @@ impl ReplySender {
                     self.send(message);
                 }
             }
-            DirectReply::JoinRejected(RejectedJoin { code, message }) => {
-                self.0
-                    .send(Reply::JoinRejected(super::error(code, message)));
+            DirectReply::JoinRejected(rejection) => {
+                self.0.send(Reply::JoinRejected(rejection.into()));
             }
             DirectReply::JoinAccepted(accepted) => {
                 let AcceptedJoin {
-                    role,
-                    name,
+                    identity,
                     snapshot: [state, progress],
                     final_event,
                 } = *accepted;
                 self.0.send(Reply::JoinAccepted(JoinAcceptance {
-                    role,
-                    name,
+                    identity,
                     subscription: events.subscribe(),
                 }));
                 self.send(state);
@@ -73,16 +70,15 @@ pub(crate) enum Reply {
 }
 
 pub(crate) struct JoinAcceptance {
-    pub(super) role: Role,
-    pub(super) name: Option<String>,
+    pub(super) identity: AcknowledgedIdentity,
     subscription: broadcast::Receiver<ServerMsg>,
 }
 
 impl JoinAcceptance {
     pub(super) fn into_joined(self) -> (ServerMsg, broadcast::Receiver<ServerMsg>) {
         let joined = ServerMsg::Joined {
-            role: self.role,
-            name: self.name,
+            role: self.identity.role,
+            name: self.identity.name,
         };
         (joined, self.subscription)
     }

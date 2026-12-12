@@ -13,6 +13,7 @@ use tokio::sync::{broadcast, mpsc::error::TryRecvError};
 use crate::protocol::{ClientMsg, ErrorCode, Role, ServerMsg};
 use crate::registry::Registry;
 use crate::room::{Command, RoomHandle};
+use crate::room_game::AcknowledgedIdentity;
 
 #[cfg(test)]
 pub(crate) use replies::channel as reply_channel;
@@ -34,14 +35,15 @@ pub enum Incoming {
 
 struct Identity {
     code: String,
-    role: Role,
-    name: Option<String>,
+    acknowledged: AcknowledgedIdentity,
 }
 
 impl Identity {
     fn conflicts(&self, intent: &ClientMsg) -> bool {
         matches!(intent, ClientMsg::JoinRoom { code, role, name, .. }
-            if code != &self.code || role != &self.role || name != &self.name)
+            if code != &self.code
+                || role != &self.acknowledged.role
+                || name != &self.acknowledged.name)
     }
 }
 
@@ -109,11 +111,10 @@ where
             };
             let identity = Identity {
                 code: handle.code.clone(),
-                role: accepted.role,
-                name: accepted.name.clone(),
+                acknowledged: accepted.identity.clone(),
             };
             let (joined, events) = accepted.into_joined();
-            if identity.role.is_host() {
+            if identity.acknowledged.role.is_host() {
                 socket.host_joined();
             }
             // Preserve handshake backpressure: do not read later input before the
@@ -169,8 +170,8 @@ async fn forward_input<I, E>(
                 if handle
                     .dispatch(Command {
                         intent,
-                        role: identity.role,
-                        name: identity.name.clone(),
+                        role: identity.acknowledged.role,
+                        name: identity.acknowledged.name.clone(),
                         replies: direct.clone(),
                     })
                     .await

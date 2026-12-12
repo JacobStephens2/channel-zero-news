@@ -32,7 +32,7 @@ pub enum Effect {
 pub enum DirectReply {
     Ordinary(Vec<ServerMsg>),
     JoinAccepted(Box<AcceptedJoin>),
-    JoinRejected(RejectedJoin),
+    JoinRejected(IntentRejection),
 }
 
 impl Default for DirectReply {
@@ -44,19 +44,31 @@ impl Default for DirectReply {
 /// An acknowledged identity and its ordered post-acknowledgement events.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AcceptedJoin {
-    pub role: Role,
-    pub name: Option<String>,
+    pub identity: AcknowledgedIdentity,
     /// Room state followed by submission progress at the time of acceptance.
     pub snapshot: [ServerMsg; 2],
     /// The player's assignment while collecting, or the slide while performing.
     pub final_event: Option<ServerMsg>,
 }
 
-/// A join that leaves the game and any existing connection identity intact.
+/// The role and optional name confirmed by Room game on acceptance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcknowledgedIdentity {
+    pub role: Role,
+    pub name: Option<String>,
+}
+
+/// The error details returned when Room game rejects an intent.
 #[derive(Debug, PartialEq, Eq)]
-pub struct RejectedJoin {
+pub struct IntentRejection {
     pub code: ErrorCode,
     pub message: String,
+}
+
+impl From<IntentRejection> for ServerMsg {
+    fn from(IntentRejection { code, message }: IntentRejection) -> Self {
+        Self::Error { code, message }
+    }
 }
 
 /// The set of messages and effects a single command produces.
@@ -78,12 +90,9 @@ impl Reaction {
         }
     }
 
-    fn join_rejected(code: ErrorCode, message: impl Into<String>) -> Self {
+    fn join_rejected(rejection: IntentRejection) -> Self {
         Self {
-            direct: DirectReply::JoinRejected(RejectedJoin {
-                code,
-                message: message.into(),
-            }),
+            direct: DirectReply::JoinRejected(rejection),
             ..Self::default()
         }
     }
@@ -156,7 +165,7 @@ impl RoomGame {
                         effects: vec![Effect::SaveFinalResponses(entries)],
                         ..Reaction::default()
                     },
-                    Err(e) => Reaction::direct_only(transition_error(e)),
+                    Err(e) => Reaction::direct_only(transition_error(e).into()),
                 },
             },
 
@@ -176,7 +185,7 @@ impl RoomGame {
                         effects: vec![Effect::ArchiveRound(entries)],
                         ..Reaction::default()
                     },
-                    Err(e) => Reaction::direct_only(transition_error(e)),
+                    Err(e) => Reaction::direct_only(transition_error(e).into()),
                 },
             },
 
@@ -492,7 +501,10 @@ fn join(
     token: Option<String>,
 ) -> Reaction {
     if requested.is_host() && token.as_deref() != Some(host_token) {
-        return Reaction::join_rejected(ErrorCode::Forbidden, "invalid or missing host token");
+        return Reaction::join_rejected(IntentRejection {
+            code: ErrorCode::Forbidden,
+            message: "invalid or missing host token".into(),
+        });
     }
 
     // Self-registration: a player who is not on the roster yet is added while
@@ -509,9 +521,7 @@ fn join(
             if !on_roster && state.phase == Phase::Lobby {
                 match state.add_player(n) {
                     Ok(()) => self_added = true,
-                    Err(e) => {
-                        return Reaction::join_rejected(ErrorCode::InvalidTransition, e.to_string())
-                    }
+                    Err(e) => return Reaction::join_rejected(transition_error(e)),
                 }
             }
         }
@@ -539,8 +549,10 @@ fn join(
     Reaction {
         broadcasts,
         direct: DirectReply::JoinAccepted(Box::new(AcceptedJoin {
-            role: requested,
-            name: join_name,
+            identity: AcknowledgedIdentity {
+                role: requested,
+                name: join_name,
+            },
             snapshot,
             final_event,
         })),
@@ -561,7 +573,7 @@ where
             broadcasts: vec![room_state(state), progress(state)],
             ..Reaction::default()
         },
-        Err(e) => Reaction::direct_only(transition_error(e)),
+        Err(e) => Reaction::direct_only(transition_error(e).into()),
     }
 }
 
@@ -592,7 +604,7 @@ fn control_slide(
             broadcasts: vec![slide_changed(current), room_state(state)],
             ..Reaction::default()
         },
-        Err(e) => Reaction::direct_only(transition_error(e)),
+        Err(e) => Reaction::direct_only(transition_error(e).into()),
     }
 }
 
@@ -620,7 +632,7 @@ fn submit(
             broadcasts: vec![progress(state), room_state(state)],
             ..Reaction::default()
         },
-        Err(e) => Reaction::direct_only(transition_error(e)),
+        Err(e) => Reaction::direct_only(transition_error(e).into()),
     }
 }
 
@@ -706,8 +718,8 @@ fn assignment(state: &GameState, name: &str) -> Option<ServerMsg> {
     Some(ServerMsg::Assignment { partner, prompts })
 }
 
-fn transition_error(e: TransitionError) -> ServerMsg {
-    ServerMsg::Error {
+fn transition_error(e: TransitionError) -> IntentRejection {
+    IntentRejection {
         code: ErrorCode::InvalidTransition,
         message: e.to_string(),
     }
