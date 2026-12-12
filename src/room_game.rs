@@ -27,23 +27,64 @@ pub enum Effect {
     ArchiveRound(Vec<ArchivedEntry>),
 }
 
+/// The originating connection's part of a reaction.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirectReply {
+    Ordinary(Vec<ServerMsg>),
+    JoinAccepted(Box<AcceptedJoin>),
+    JoinRejected(RejectedJoin),
+}
+
+impl Default for DirectReply {
+    fn default() -> Self {
+        Self::Ordinary(Vec::new())
+    }
+}
+
+/// An acknowledged identity and its ordered post-acknowledgement events.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AcceptedJoin {
+    pub role: Role,
+    pub name: Option<String>,
+    /// Room state followed by submission progress at the time of acceptance.
+    pub snapshot: [ServerMsg; 2],
+    /// The player's assignment while collecting, or the slide while performing.
+    pub final_event: Option<ServerMsg>,
+}
+
+/// A join that leaves the game and any existing connection identity intact.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RejectedJoin {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
 /// The set of messages and effects a single command produces.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Reaction {
     /// Fanned out to every subscriber of the room.
     pub broadcasts: Vec<ServerMsg>,
     /// Sent only to the originating connection.
-    pub direct: Vec<ServerMsg>,
+    pub direct: DirectReply,
     /// Durable side effects to run against the database.
     pub effects: Vec<Effect>,
 }
 
 impl Reaction {
     fn direct_only(msg: ServerMsg) -> Self {
-        Reaction {
-            broadcasts: vec![],
-            direct: vec![msg],
-            effects: vec![],
+        Self {
+            direct: DirectReply::Ordinary(vec![msg]),
+            ..Self::default()
+        }
+    }
+
+    fn join_rejected(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            direct: DirectReply::JoinRejected(RejectedJoin {
+                code,
+                message: message.into(),
+            }),
+            ..Self::default()
         }
     }
 }
@@ -111,9 +152,9 @@ impl RoomGame {
                             slide_changed(current),
                             room_state(state),
                         ],
-                        direct: vec![],
                         // The round's responses are now final — persist them.
                         effects: vec![Effect::SaveFinalResponses(entries)],
+                        ..Reaction::default()
                     },
                     Err(e) => Reaction::direct_only(transition_error(e)),
                 },
@@ -132,8 +173,8 @@ impl RoomGame {
                 Ok(()) => match state.archive_round() {
                     Ok(entries) => Reaction {
                         broadcasts: vec![room_state(state)],
-                        direct: vec![],
                         effects: vec![Effect::ArchiveRound(entries)],
+                        ..Reaction::default()
                     },
                     Err(e) => Reaction::direct_only(transition_error(e)),
                 },
@@ -441,9 +482,8 @@ impl GameState {
     }
 }
 
-/// Handle a join: validate the host token, self-register an unknown player, and
-/// send the new connection its initial state (and, for a player, their
-/// assignment) directly.
+/// Validate a join, self-register a new lobby player, and capture the snapshot
+/// for an accepted connection.
 fn join(
     state: &mut GameState,
     host_token: &str,
@@ -452,10 +492,7 @@ fn join(
     token: Option<String>,
 ) -> Reaction {
     if requested.is_host() && token.as_deref() != Some(host_token) {
-        return Reaction::direct_only(ServerMsg::Error {
-            code: ErrorCode::Forbidden,
-            message: "invalid or missing host token".into(),
-        });
+        return Reaction::join_rejected(ErrorCode::Forbidden, "invalid or missing host token");
     }
 
     // Self-registration: a player who is not on the roster yet is added while
@@ -472,47 +509,42 @@ fn join(
             if !on_roster && state.phase == Phase::Lobby {
                 match state.add_player(n) {
                     Ok(()) => self_added = true,
-                    Err(e) => return Reaction::direct_only(transition_error(e)),
+                    Err(e) => {
+                        return Reaction::join_rejected(ErrorCode::InvalidTransition, e.to_string())
+                    }
                 }
             }
         }
     }
 
-    let mut direct = vec![
-        ServerMsg::Joined {
-            role: requested,
-            name: join_name.clone(),
-        },
-        room_state(state),
-        progress(state),
-    ];
-
-    // While collecting, a player gets their partner + prompts to fill in.
-    if requested == Role::Player && state.phase == Phase::Collecting {
-        if let Some(n) = join_name.as_deref() {
-            if let Some(assignment) = assignment(state, n) {
-                direct.push(assignment);
-            }
+    let snapshot = [room_state(state), progress(state)];
+    let final_event = match (state.phase, requested) {
+        (Phase::Collecting, Role::Player) => {
+            join_name.as_deref().and_then(|n| assignment(state, n))
         }
-    }
-
-    // Reconnecting (or joining) mid-performance: send the current slide so the
-    // client can render the stage immediately, not just on the next move.
-    if let (Phase::Performing, Some(deck)) = (state.phase, &state.performance_deck) {
-        direct.push(slide_changed(deck.current()));
-    }
+        (Phase::Performing, _) => state
+            .performance_deck
+            .as_ref()
+            .map(|deck| slide_changed(deck.current())),
+        _ => None,
+    };
 
     // If a new player just appeared on the roster, let everyone (host/display) see it.
     let broadcasts = if self_added {
-        vec![room_state(state), progress(state)]
+        snapshot.to_vec()
     } else {
         vec![]
     };
 
     Reaction {
         broadcasts,
-        direct,
-        effects: vec![],
+        direct: DirectReply::JoinAccepted(Box::new(AcceptedJoin {
+            role: requested,
+            name: join_name,
+            snapshot,
+            final_event,
+        })),
+        ..Reaction::default()
     }
 }
 
@@ -527,8 +559,7 @@ where
     match f(state) {
         Ok(()) => Reaction {
             broadcasts: vec![room_state(state), progress(state)],
-            direct: vec![],
-            effects: vec![],
+            ..Reaction::default()
         },
         Err(e) => Reaction::direct_only(transition_error(e)),
     }
@@ -559,8 +590,7 @@ fn control_slide(
     match state.navigate(movement) {
         Ok(current) => Reaction {
             broadcasts: vec![slide_changed(current), room_state(state)],
-            direct: vec![],
-            effects: vec![],
+            ..Reaction::default()
         },
         Err(e) => Reaction::direct_only(transition_error(e)),
     }
@@ -588,8 +618,7 @@ fn submit(
     match state.submit_responses(&player_name, responses, signoff) {
         Ok(()) => Reaction {
             broadcasts: vec![progress(state), room_state(state)],
-            direct: vec![],
-            effects: vec![],
+            ..Reaction::default()
         },
         Err(e) => Reaction::direct_only(transition_error(e)),
     }

@@ -25,7 +25,7 @@ use futures_util::future::BoxFuture;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 
-use crate::direct::DirectSender;
+use crate::connection::ReplySender;
 use crate::protocol::{ClientMsg, Role, ServerMsg};
 use crate::room_game::{Effect, RoomGame};
 use crate::state::PromptSet;
@@ -45,26 +45,8 @@ pub(crate) struct Command {
     pub intent: ClientMsg,
     pub role: Role,
     pub name: Option<String>,
-    /// Channel for events meant only for the originating connection.
-    pub direct: DirectSender<Delivery>,
-}
-
-/// Runtime-only snapshot boundaries. Each envelope still occupies exactly one
-/// actual-message slot; neither metadata field is part of the wire protocol.
-pub(crate) struct Delivery {
-    pub message: ServerMsg,
-    pub snapshot_start: Option<broadcast::Receiver<ServerMsg>>,
-    pub snapshot_complete: bool,
-}
-
-impl Delivery {
-    pub(crate) fn ordinary(message: ServerMsg) -> Self {
-        Self {
-            message,
-            snapshot_start: None,
-            snapshot_complete: false,
-        }
-    }
+    /// Publishes the direct result to the originating connection.
+    pub replies: ReplySender,
 }
 
 /// A cloneable handle to a running room actor.
@@ -161,20 +143,7 @@ async fn run(
             // Errs only when there are zero subscribers — fine to ignore.
             let _ = events_tx.send(msg);
         }
-        // The cut follows self-registration broadcasts and precedes every later
-        // command. Queue the complete prefix synchronously at that same cut.
-        let snapshot = matches!(reaction.direct.first(), Some(ServerMsg::Joined { .. }));
-        let mut subscription = snapshot.then(|| events_tx.subscribe());
-        let reply_count = reaction.direct.len();
-        for (index, msg) in reaction.direct.into_iter().enumerate() {
-            // Never waits, so one connection's full channel cannot hold up
-            // the room; the overflow closes that connection instead.
-            cmd.direct.send(Delivery {
-                message: msg,
-                snapshot_start: subscription.take(),
-                snapshot_complete: snapshot && index + 1 == reply_count,
-            });
-        }
+        cmd.replies.publish(reaction.direct, &events_tx);
         if let Some(writer) = &mut writer {
             for effect in reaction.effects {
                 // A stalled write cannot keep a removed actor or its sockets alive.

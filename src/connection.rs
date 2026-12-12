@@ -2,16 +2,22 @@
 //! prefixes, bounded delivery and termination. Transport adapters supply only
 //! framed events and a server-event sink; the actor owns game state.
 
+mod replies;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{broadcast, mpsc::error::TryRecvError};
 
-use crate::direct::{self, DirectReceiver, DirectSender};
 use crate::protocol::{ClientMsg, ErrorCode, Role, ServerMsg};
 use crate::registry::Registry;
-use crate::room::{Command, Delivery, RoomHandle};
+use crate::room::{Command, RoomHandle};
+
+#[cfg(test)]
+pub(crate) use replies::channel as reply_channel;
+pub(crate) use replies::ReplySender;
+use replies::{Reply, ReplyReceiver};
 
 /// Bound the final removal error even when an earlier socket write is stalled.
 const REMOVAL_WRITE_GRACE: Duration = Duration::from_secs(1);
@@ -72,7 +78,7 @@ where
             .await;
         return;
     };
-    let (direct_tx, mut direct_rx) = direct::channel();
+    let (direct_tx, mut direct_rx) = replies::channel();
     let overflowed = direct_rx.overflowed();
     let removed = {
         let session = async {
@@ -83,7 +89,7 @@ where
                     intent: join,
                     role: Role::Display,
                     name: None,
-                    direct: direct_tx.clone(),
+                    replies: direct_tx.clone(),
                 })
                 .await
                 .is_err()
@@ -93,27 +99,26 @@ where
             let Some(first) = direct_rx.recv().await else {
                 return;
             };
-            let identity = match &first.message {
-                ServerMsg::Joined { role, name } => Identity {
-                    code: handle.code.clone(),
-                    role: *role,
-                    name: name.clone(),
-                },
-                ServerMsg::Error { .. } => {
-                    let _ = outgoing.send(first.message).await;
+            let accepted = match first {
+                Reply::JoinAccepted(accepted) => accepted,
+                Reply::JoinRejected(message) => {
+                    let _ = outgoing.send(message).await;
                     return;
                 }
-                _ => return,
+                Reply::Ordinary(_) | Reply::SnapshotEnd(_) => return,
             };
-            let Some(events) = first.snapshot_start else {
-                return;
+            let identity = Identity {
+                code: handle.code.clone(),
+                role: accepted.role,
+                name: accepted.name.clone(),
             };
+            let (joined, events) = accepted.into_joined();
             if identity.role.is_host() {
                 socket.host_joined();
             }
             // Preserve handshake backpressure: do not read later input before the
             // first acknowledgement has been written.
-            if outgoing.send(first.message).await.is_err() {
+            if outgoing.send(joined).await.is_err() {
                 return;
             }
             tokio::select! {
@@ -148,7 +153,7 @@ async fn forward_input<I, E>(
     incoming: &mut I,
     handle: &RoomHandle,
     identity: &Identity,
-    direct: DirectSender<Delivery>,
+    direct: ReplySender,
 ) where
     I: Stream<Item = Result<Incoming, E>> + Unpin,
 {
@@ -158,10 +163,7 @@ async fn forward_input<I, E>(
         }
         match frame {
             Incoming::Intent(intent) if identity.conflicts(&intent) => {
-                direct.send(Delivery::ordinary(error(
-                    ErrorCode::Forbidden,
-                    "join identity cannot change",
-                )));
+                direct.send(error(ErrorCode::Forbidden, "join identity cannot change"));
             }
             Incoming::Intent(intent) => {
                 if handle
@@ -169,7 +171,7 @@ async fn forward_input<I, E>(
                         intent,
                         role: identity.role,
                         name: identity.name.clone(),
-                        direct: direct.clone(),
+                        replies: direct.clone(),
                     })
                     .await
                     .is_err()
@@ -177,10 +179,9 @@ async fn forward_input<I, E>(
                     return;
                 }
             }
-            Incoming::MalformedText => direct.send(Delivery::ordinary(error(
-                ErrorCode::BadRequest,
-                "could not parse message",
-            ))),
+            Incoming::MalformedText => {
+                direct.send(error(ErrorCode::BadRequest, "could not parse message"));
+            }
             Incoming::NonText => {}
         }
         if direct.is_overflowed() {
@@ -190,7 +191,7 @@ async fn forward_input<I, E>(
 }
 
 async fn deliver<O>(
-    mut direct: DirectReceiver<Delivery>,
+    mut direct: ReplyReceiver,
     mut events: broadcast::Receiver<ServerMsg>,
     outgoing: &mut O,
 ) where
@@ -233,15 +234,21 @@ async fn deliver<O>(
             }
         };
         let Some(reply) = reply else { return };
-        if let Some(subscription) = reply.snapshot_start {
-            events = subscription;
-            selected_broadcast = None;
-            snapshot = true;
-        }
-        if reply.snapshot_complete {
-            snapshot = false;
-        }
-        if direct.is_overflowed() || outgoing.send(reply.message).await.is_err() {
+        let message = match reply {
+            Reply::JoinAccepted(accepted) => {
+                let (joined, subscription) = accepted.into_joined();
+                events = subscription;
+                selected_broadcast = None;
+                snapshot = true;
+                joined
+            }
+            Reply::SnapshotEnd(message) => {
+                snapshot = false;
+                message
+            }
+            Reply::Ordinary(message) | Reply::JoinRejected(message) => message,
+        };
+        if direct.is_overflowed() || outgoing.send(message).await.is_err() {
             return;
         }
     }

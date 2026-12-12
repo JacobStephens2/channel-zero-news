@@ -34,6 +34,7 @@ channel-zero/
     ├── client_address.rs  the client address a room create counts against
     ├── ws.rs              WebSocket upgrade + frame/JSON conversion
     ├── connection.rs      Room connection admission, identity, delivery + termination
+    ├── connection/replies.rs  direct result publication and snapshot markers
     ├── room.rs            per-room actor: command queue, delivery + effect execution
     ├── room_game.rs       opaque, pure Room game: intents → ordered reactions
     ├── direct.rs          per-connection direct reply channel (fixed capacity)
@@ -65,38 +66,46 @@ they never send state.
 Room game is synchronous and pure. `RoomGame::new(code, prompt_sets, host_token)`
 captures room metadata, the catalog and host credential once; `apply` is its only
 intent operation. It owns roster/round transitions, authorization, assignments,
-join replay, slides and ordered `Reaction` vectors (`broadcasts`, `direct`,
-`effects`). Mutable representation, raw transitions and projection helpers are
-private to the `room_game` module. The actor supplies trusted connection role/name,
-retains immutable room-code metadata and executes effects sequentially after
-delivery enqueueing. Shared `PromptSet`, `Phase`, `Slide`, `ArchivedEntry` and
-limits remain at their existing `state` import paths. There is no state getter
-or free reducer entry point.
+join replay and slides. Each `Reaction` carries ordered broadcasts and durable
+effects alongside a typed direct result. Ordinary replies carry ordered events,
+an accepted join carries the acknowledged role and optional name, room state,
+submission progress and any final assignment or slide, and a rejected join
+carries the error code and message. Mutable representation, raw transitions and
+projection helpers are private to the `room_game` module. The actor supplies
+trusted connection role/name and executes effects sequentially after delivery
+enqueueing. A later Pong confirms that the actor finished the preceding effects.
+Shared `PromptSet`, `Phase`, `Slide`, `ArchivedEntry` and limits live in `state`.
 
 `connection::run(registry, incoming, outgoing)` owns one Room connection. Both
 the WebSocket adapter and controlled in-process adapters supply a standard
 futures stream of parsed intents, malformed text or non-text frames, plus a
 sink of server events. Stream errors/end and sink errors end the attempt. The
-runner acquires the registry's existing socket guard, freezes the actor's
-acknowledged room/role/name, and dispatches later intents with that identity.
-Matching joins replay the snapshot; identity changes are forbidden, and host
-replays must still present the token.
+runner acquires the registry's socket guard, combines the retained room code
+with the actor-acknowledged role and name, and dispatches later intents with
+that frozen identity. Matching joins replay the snapshot, and host replays
+must still present the token. A rejected initial join sends the error and ends
+the attempt. A rejected replay leaves the connection's identity and
+subscription in place.
 
-The actor publishes any self-registration events, creates a new broadcast
-subscription, and queues the complete join/replay snapshot at one serialized
-cut. Private delivery envelopes carry the subscription on the first actual
-reply and mark the final reply. They add no queue slots or JSON fields. The
-runner replaces the old subscription, discards its backlog and finishes the
-direct prefix before delivering post-cut broadcasts. Parser errors do not end
-a prefix. Direct replies take priority, including a readiness recheck before
-writing a selected broadcast. Broadcasts retain the 256-event lag/skip policy;
-direct traffic can delay that connection's broadcasts.
+In one actor turn, the actor publishes Room activity and broadcasts from any
+self-registration, then hands the direct result to the private Room connection
+reply module. On acceptance, the reply module cuts a fresh broadcast
+subscription and queues the complete snapshot. A typed start carries the
+subscription and acknowledged identity and projects to `Joined` for both
+admission and replay. The typed end carries the final event. Each actual
+message occupies one of 32 direct-queue slots. The runner drops the replaced
+subscription and any event selected from it, then delivers the direct prefix
+through the typed end before delivering post-cut broadcasts. Parser errors can
+interleave with that prefix. Direct replies take priority, including a readiness
+recheck before writing a selected broadcast. Broadcasts retain the 256-event
+lag/skip policy.
 
 Scoped input/output futures run under overflow and actor-closure supervision.
 Any terminal event cancels sibling work, including pending writes, and drops
 the guard; cancelling the runner does the same. No detached forwarding task
-keeps a socket alive. The runner reports acknowledged host joins to the
-registry. Removal cancels pending writes, attempts a final `unknown_room`
+keeps a socket alive. The runner reports initial host acceptance to the
+registry before starting the `Joined` write and polls later input once that
+write completes. Removal cancels pending writes, attempts a final `unknown_room`
 within the one-second write grace, and releases the socket guard. Room session,
 Player round participation and Performance stage
 remain tab-side owners with their current interfaces.
