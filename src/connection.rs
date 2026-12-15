@@ -11,7 +11,7 @@ use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{broadcast, mpsc::error::TryRecvError};
 
 use crate::protocol::{ClientMsg, ErrorCode, Role, ServerMsg};
-use crate::registry::Registry;
+use crate::registry::{OpenSocketError, Registry};
 use crate::room::{Command, RoomHandle};
 use crate::room_game::AcknowledgedIdentity;
 
@@ -68,17 +68,26 @@ where
         }
         _ => return,
     };
-    let ClientMsg::JoinRoom { code, .. } = &join else {
+    let ClientMsg::JoinRoom { code, token, .. } = &join else {
         unreachable!()
     };
-    let Some((handle, socket)) = registry.open_socket(code).await else {
-        let _ = outgoing
-            .send(error(
-                ErrorCode::UnknownRoom,
-                format!("no room with code {code}"),
-            ))
-            .await;
-        return;
+    // Checked before the cap, while the room actor still authorizes the join.
+    // A full room otherwise refuses its host along with everyone else.
+    let (handle, socket) = match registry.open_socket(code, token.as_deref()).await {
+        Ok(opened) => opened,
+        Err(refusal) => {
+            let refusal = match refusal {
+                OpenSocketError::UnknownRoom => {
+                    error(ErrorCode::UnknownRoom, format!("no room with code {code}"))
+                }
+                OpenSocketError::AtSocketLimit => error(
+                    ErrorCode::RoomFull,
+                    format!("room {code} has too many open sockets"),
+                ),
+            };
+            let _ = outgoing.send(refusal).await;
+            return;
+        }
     };
     let (direct_tx, mut direct_rx) = replies::channel();
     let overflowed = direct_rx.overflowed();
