@@ -136,7 +136,7 @@ impl RetainedRoom {
 
     /// Attach one socket, unless the room already holds
     /// [`MAX_SOCKETS_PER_ROOM`]. A refused attach changes nothing.
-    fn socket_opened(&mut self) -> bool {
+    fn try_attach_socket(&mut self) -> bool {
         if self.sockets >= MAX_SOCKETS_PER_ROOM {
             return false;
         }
@@ -348,7 +348,7 @@ impl Registry {
     ) -> Result<(RoomHandle, LiveSocket), OpenSocketError> {
         let mut rooms = self.write();
         let room = rooms.get_mut(code).ok_or(OpenSocketError::UnknownRoom)?;
-        if !room.socket_opened() {
+        if !room.try_attach_socket() {
             return Err(OpenSocketError::AtSocketLimit);
         }
         let handle = room.handle.clone();
@@ -556,6 +556,31 @@ mod tests {
         (handle, socket)
     }
 
+    /// Attach `count` sockets to a room, the first as its acknowledged host,
+    /// and return their guards. Holding the guards holds the places.
+    async fn fill_sockets(reg: &Arc<Registry>, code: &str, count: usize) -> Vec<LiveSocket> {
+        let mut sockets = Vec::new();
+        if count > 0 {
+            let (_handle, first) = open_host_socket(reg, code).await;
+            sockets.push(first);
+            for _ in 1..count {
+                let (_handle, socket) = reg.open_socket(code).await.unwrap();
+                sockets.push(socket);
+            }
+        }
+        sockets
+    }
+
+    /// The next socket for `code` is refused at the room's socket limit.
+    async fn assert_at_socket_limit(reg: &Arc<Registry>, code: &str) {
+        let err = reg
+            .open_socket(code)
+            .await
+            .err()
+            .expect("a socket past the limit");
+        assert_eq!(err, OpenSocketError::AtSocketLimit);
+    }
+
     #[tokio::test]
     async fn create_and_lookup() {
         let reg = Registry::new();
@@ -693,23 +718,8 @@ mod tests {
     async fn a_room_holds_at_most_its_socket_limit_and_frees_a_place_when_one_closes() {
         let reg = Registry::new();
         let created = reg.create_room(address(0), sets(), None).await.unwrap();
-        let mut sockets = Vec::new();
-        for n in 0..MAX_SOCKETS_PER_ROOM {
-            let (_handle, socket) = reg
-                .open_socket(&created.code)
-                .await
-                .unwrap_or_else(|e| panic!("socket {n} under the limit: {e}"));
-            if n == 0 {
-                socket.host_joined();
-            }
-            sockets.push(socket);
-        }
-        let err = reg
-            .open_socket(&created.code)
-            .await
-            .err()
-            .expect("a socket past the limit");
-        assert_eq!(err, OpenSocketError::AtSocketLimit);
+        let mut sockets = fill_sockets(&reg, &created.code, MAX_SOCKETS_PER_ROOM).await;
+        assert_at_socket_limit(&reg, &created.code).await;
         let unknown = reg
             .open_socket("ZZZZ")
             .await
@@ -724,32 +734,15 @@ mod tests {
             .await
             .expect("closing a socket frees its place");
         // The replacement took the freed place, so the room is full again.
-        let err = reg
-            .open_socket(&created.code)
-            .await
-            .err()
-            .expect("a socket past the limit");
-        assert_eq!(err, OpenSocketError::AtSocketLimit);
+        assert_at_socket_limit(&reg, &created.code).await;
     }
 
     #[tokio::test]
     async fn the_socket_limit_is_per_room() {
         let reg = Registry::new();
-        let mut sockets = Vec::new();
         let full = reg.create_room(address(0), sets(), None).await.unwrap();
-        for n in 0..MAX_SOCKETS_PER_ROOM {
-            let (_handle, socket) = reg.open_socket(&full.code).await.unwrap();
-            if n == 0 {
-                socket.host_joined();
-            }
-            sockets.push(socket);
-        }
-        let err = reg
-            .open_socket(&full.code)
-            .await
-            .err()
-            .expect("a socket past the limit");
-        assert_eq!(err, OpenSocketError::AtSocketLimit);
+        let sockets = fill_sockets(&reg, &full.code, MAX_SOCKETS_PER_ROOM).await;
+        assert_at_socket_limit(&reg, &full.code).await;
 
         let other = reg.create_room(address(1), sets(), None).await.unwrap();
         let (_handle, _socket) = reg
@@ -763,14 +756,7 @@ mod tests {
     async fn concurrent_joins_cannot_both_take_the_last_socket_place() {
         let reg = Registry::new();
         let created = reg.create_room(address(0), sets(), None).await.unwrap();
-        let mut sockets = Vec::new();
-        for n in 0..MAX_SOCKETS_PER_ROOM - 1 {
-            let (_handle, socket) = reg.open_socket(&created.code).await.unwrap();
-            if n == 0 {
-                socket.host_joined();
-            }
-            sockets.push(socket);
-        }
+        let mut sockets = fill_sockets(&reg, &created.code, MAX_SOCKETS_PER_ROOM - 1).await;
         let mut attempts = Vec::new();
         for _ in 0..16 {
             let reg = Arc::clone(&reg);
