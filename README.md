@@ -160,7 +160,10 @@ socket state, and activity. Both explicit removal and expiry stop the actor
 and cancel pending durable effects. Attached connections attempt a final
 `unknown_room` within the one-second write grace and then close. A client that
 receives it clears its recovery record. Creation retains at most 128 live rooms
-(`MAX_LIVE_ROOMS`) and answers 503 past that.
+(`MAX_LIVE_ROOMS`) and answers 503 past that. Each room holds at most 128
+concurrently open sockets (`MAX_SOCKETS_PER_ROOM`); a further join to a room
+at that limit receives `room_full` and closes, and can join again once one of
+the room's sockets closes.
 
 ## REST surface
 

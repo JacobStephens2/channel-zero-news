@@ -9,7 +9,9 @@
 //! Creation retains at most [`MAX_LIVE_ROOMS`] rooms, at most
 //! [`MAX_ROOMS_PER_CLIENT`] of them created by one [`ClientAddress`], and draws
 //! at most [`MAX_JOIN_CODE_ATTEMPTS`] join codes. Past any limit it retains
-//! nothing.
+//! nothing. Each retained room holds at most [`MAX_SOCKETS_PER_ROOM`]
+//! concurrently open sockets; a further join to a room at that limit is
+//! refused and attaches nothing.
 //!
 //! One watcher per retained room checks the first of three deadlines:
 //!
@@ -69,6 +71,18 @@ pub const MAX_ROOMS_PER_CLIENT: usize = 8;
 /// creation returns [`CreateRoomError::NoJoinCode`] and retains nothing.
 pub const MAX_JOIN_CODE_ATTEMPTS: usize = 32;
 
+/// Concurrently open sockets one room may have. A further join to a room at
+/// this limit is refused and attaches nothing; it can join again once one of
+/// the room's sockets closes.
+///
+/// The roster holds at most 64 players
+/// ([`MAX_ROSTER_PLAYERS`](crate::state::MAX_ROSTER_PLAYERS)), so a full
+/// party needs those players' sockets plus the host and
+/// display, with room left for a reconnect whose old socket has not closed
+/// yet. Twice the roster cap covers that without letting one room hold
+/// unbounded sockets.
+pub const MAX_SOCKETS_PER_ROOM: usize = 128;
+
 /// How long a room may have zero sockets before it is removed. It is also the
 /// creation deadline: a room whose host join is not acknowledged this long
 /// after creation is removed, whatever sockets are attached.
@@ -120,11 +134,17 @@ impl RetainedRoom {
         self.serial == room.serial
     }
 
-    fn socket_opened(&mut self) {
+    /// Attach one socket, unless the room already holds
+    /// [`MAX_SOCKETS_PER_ROOM`]. A refused attach changes nothing.
+    fn socket_opened(&mut self) -> bool {
+        if self.sockets >= MAX_SOCKETS_PER_ROOM {
+            return false;
+        }
         self.sockets += 1;
         if self.host_joined && self.sockets == 1 {
             self.socket_deadline.send_replace(None);
         }
+        true
     }
 
     fn acknowledge_host(&mut self) {
@@ -176,6 +196,17 @@ pub enum CreateRoomError {
     /// No free join code turned up within [`MAX_JOIN_CODE_ATTEMPTS`].
     #[error("could not allocate a join code")]
     NoJoinCode,
+}
+
+/// Why [`Registry::open_socket`] attached no socket.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OpenSocketError {
+    /// No room with the given join code is retained.
+    #[error("no room with that code")]
+    UnknownRoom,
+    /// The room already holds [`MAX_SOCKETS_PER_ROOM`] open sockets.
+    #[error("too many open sockets in this room")]
+    AtSocketLimit,
 }
 
 /// Held for as long as one WebSocket is attached to a room. Dropping it,
@@ -304,14 +335,24 @@ impl Registry {
         self.read().get(code).map(|room| room.handle.clone())
     }
 
-    /// Attach one socket to a live room. `None` when the code is not retained.
-    /// The returned guard is that socket: drop it when the connection ends.
-    pub async fn open_socket(self: &Arc<Self>, code: &str) -> Option<(RoomHandle, LiveSocket)> {
+    /// Attach one socket to a live room. The returned guard is that socket:
+    /// drop it when the connection ends. Attaches nothing when the code is
+    /// not retained ([`OpenSocketError::UnknownRoom`]) or the room already
+    /// holds [`MAX_SOCKETS_PER_ROOM`] open sockets
+    /// ([`OpenSocketError::AtSocketLimit`]); the check and the count happen
+    /// under the same write lock, so concurrent joins cannot both take the
+    /// last place.
+    pub async fn open_socket(
+        self: &Arc<Self>,
+        code: &str,
+    ) -> Result<(RoomHandle, LiveSocket), OpenSocketError> {
         let mut rooms = self.write();
-        let room = rooms.get_mut(code)?;
-        room.socket_opened();
+        let room = rooms.get_mut(code).ok_or(OpenSocketError::UnknownRoom)?;
+        if !room.socket_opened() {
+            return Err(OpenSocketError::AtSocketLimit);
+        }
         let handle = room.handle.clone();
-        Some((
+        Ok((
             handle,
             LiveSocket {
                 registry: Arc::clone(self),
@@ -646,6 +687,111 @@ mod tests {
         assert_eq!(room.code, "FREE1");
         assert_eq!(draws, MAX_JOIN_CODE_ATTEMPTS);
         assert_eq!(reg.count().await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_room_holds_at_most_its_socket_limit_and_frees_a_place_when_one_closes() {
+        let reg = Registry::new();
+        let created = reg.create_room(address(0), sets(), None).await.unwrap();
+        let mut sockets = Vec::new();
+        for n in 0..MAX_SOCKETS_PER_ROOM {
+            let (_handle, socket) = reg
+                .open_socket(&created.code)
+                .await
+                .unwrap_or_else(|e| panic!("socket {n} under the limit: {e}"));
+            if n == 0 {
+                socket.host_joined();
+            }
+            sockets.push(socket);
+        }
+        let err = reg
+            .open_socket(&created.code)
+            .await
+            .err()
+            .expect("a socket past the limit");
+        assert_eq!(err, OpenSocketError::AtSocketLimit);
+        let unknown = reg
+            .open_socket("ZZZZ")
+            .await
+            .err()
+            .expect("a socket for a missing room");
+        assert_eq!(unknown, OpenSocketError::UnknownRoom);
+        assert!(reg.get(&created.code).await.is_some());
+
+        drop(sockets.pop());
+        let (_handle, _replacement) = reg
+            .open_socket(&created.code)
+            .await
+            .expect("closing a socket frees its place");
+        // The replacement took the freed place, so the room is full again.
+        let err = reg
+            .open_socket(&created.code)
+            .await
+            .err()
+            .expect("a socket past the limit");
+        assert_eq!(err, OpenSocketError::AtSocketLimit);
+    }
+
+    #[tokio::test]
+    async fn the_socket_limit_is_per_room() {
+        let reg = Registry::new();
+        let mut sockets = Vec::new();
+        let full = reg.create_room(address(0), sets(), None).await.unwrap();
+        for n in 0..MAX_SOCKETS_PER_ROOM {
+            let (_handle, socket) = reg.open_socket(&full.code).await.unwrap();
+            if n == 0 {
+                socket.host_joined();
+            }
+            sockets.push(socket);
+        }
+        let err = reg
+            .open_socket(&full.code)
+            .await
+            .err()
+            .expect("a socket past the limit");
+        assert_eq!(err, OpenSocketError::AtSocketLimit);
+
+        let other = reg.create_room(address(1), sets(), None).await.unwrap();
+        let (_handle, _socket) = reg
+            .open_socket(&other.code)
+            .await
+            .expect("another room is under its own socket limit");
+        drop(sockets);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_joins_cannot_both_take_the_last_socket_place() {
+        let reg = Registry::new();
+        let created = reg.create_room(address(0), sets(), None).await.unwrap();
+        let mut sockets = Vec::new();
+        for n in 0..MAX_SOCKETS_PER_ROOM - 1 {
+            let (_handle, socket) = reg.open_socket(&created.code).await.unwrap();
+            if n == 0 {
+                socket.host_joined();
+            }
+            sockets.push(socket);
+        }
+        let mut attempts = Vec::new();
+        for _ in 0..16 {
+            let reg = Arc::clone(&reg);
+            let code = created.code.clone();
+            attempts.push(tokio::spawn(async move { reg.open_socket(&code).await }));
+        }
+        let mut opened = 0;
+        let mut refused = 0;
+        for attempt in attempts {
+            match attempt.await.unwrap() {
+                Ok((_handle, socket)) => {
+                    opened += 1;
+                    sockets.push(socket);
+                }
+                Err(OpenSocketError::AtSocketLimit) => refused += 1,
+                Err(other) => panic!("unexpected refusal: {other}"),
+            }
+        }
+        assert_eq!(opened, 1);
+        assert_eq!(refused, 15);
+        drop(sockets);
     }
 
     #[tokio::test]

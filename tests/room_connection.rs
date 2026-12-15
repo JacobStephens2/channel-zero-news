@@ -7,7 +7,9 @@ use channel_zero::{
     client_address::ClientAddress,
     connection::Incoming,
     protocol::{ClientMsg, ErrorCode, Role, ServerMsg},
-    registry::{NewRoom, Registry, IDLE_WITHOUT_ACTIVITY, IDLE_WITHOUT_SOCKET},
+    registry::{
+        NewRoom, Registry, IDLE_WITHOUT_ACTIVITY, IDLE_WITHOUT_SOCKET, MAX_SOCKETS_PER_ROOM,
+    },
     state::{Phase, PromptSet, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_PLAYERS},
 };
 use tokio::time::{sleep, sleep_until, Instant};
@@ -764,4 +766,40 @@ async fn activity_expiry_terminates_a_hosted_connection_with_its_first_write_blo
     host.ended().await;
     assert!(Instant::now() >= deadline + Duration::from_secs(1));
     assert!(host.input.as_ref().unwrap().is_closed());
+}
+
+#[tokio::test]
+async fn a_room_at_its_socket_limit_refuses_further_joins_until_a_socket_closes() {
+    let (registry, room) = room().await;
+    let mut host = Connection::admit(&registry, join(&room, Role::Host, None)).await;
+    let mut displays = Vec::new();
+    for _ in 1..MAX_SOCKETS_PER_ROOM {
+        displays.push(Connection::admit(&registry, join(&room, Role::Display, None)).await);
+    }
+
+    // The next socket is refused, and its attempt ends without joining.
+    let mut refused = Connection::start(&registry);
+    refused
+        .send(join(&room, Role::Player, Some("Refused")))
+        .await;
+    assert_error(refused.recv().await, ErrorCode::RoomFull);
+    refused.ended().await;
+
+    // Sockets already open are unaffected, a replay on one of them is not a
+    // new socket, and the refused player never reached the roster.
+    host.barrier().await;
+    host.send(join(&room, Role::Host, None)).await;
+    assert!(matches!(host.recv().await, ServerMsg::Joined { .. }));
+    roster(host.recv().await, &[]);
+    assert!(matches!(
+        host.recv().await,
+        ServerMsg::SubmissionProgress { total: 0, .. }
+    ));
+
+    // Once one socket closes, its place can be taken by a new join.
+    let mut closing = displays.pop().unwrap();
+    closing.input.take();
+    closing.ended().await;
+    let mut ann = Connection::admit(&registry, join(&room, Role::Player, Some("Ann"))).await;
+    ann.barrier().await;
 }

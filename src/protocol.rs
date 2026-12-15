@@ -106,6 +106,8 @@ pub enum ErrorCode {
     NotJoined,
     /// The payload could not be parsed.
     BadRequest,
+    /// The room already has as many concurrently open sockets as it allows.
+    RoomFull,
 }
 
 /// Server → client events.
@@ -203,6 +205,18 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"error\""));
         assert!(json.contains("\"code\":\"forbidden\""));
+    }
+
+    #[test]
+    fn room_full_error_serializes_its_code() {
+        let msg = ServerMsg::Error {
+            code: ErrorCode::RoomFull,
+            message: "room ABCD has too many open sockets".into(),
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"code\":\"room_full\""));
+        let back: ServerMsg = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
     }
 
     #[test]

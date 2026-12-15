@@ -15,7 +15,7 @@ use std::time::Duration;
 use channel_zero::app::{self, build_router, AppState};
 use channel_zero::client_address::ClientAddress;
 use channel_zero::protocol::{ClientMsg, ErrorCode, Role, ServerMsg};
-use channel_zero::registry::{IDLE_WITHOUT_SOCKET, MAX_LIVE_ROOMS};
+use channel_zero::registry::{IDLE_WITHOUT_SOCKET, MAX_LIVE_ROOMS, MAX_SOCKETS_PER_ROOM};
 use channel_zero::state::PromptSet;
 use futures_util::StreamExt;
 use tokio::net::TcpListener;
@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{create_room, http, join, recv_until, send, Ws};
+use common::{connect, create_room, http, join, recv_until, send, Ws};
 
 fn prompt_sets() -> Vec<PromptSet> {
     vec![PromptSet {
@@ -369,5 +369,45 @@ async fn bytes_a_client_sends_before_the_entry_apache_appends_do_not_lift_its_qu
         );
     }
     assert_eq!(running.state.registry.count().await, 8);
+    drop(sockets);
+}
+
+#[tokio::test]
+async fn a_room_at_its_socket_limit_refuses_a_websocket_join_until_a_socket_closes() {
+    let running = spawn_server(Peers::Unknown).await;
+    let (code, _host_token) = create_room(&running.addr).await;
+    let mut sockets = Vec::new();
+    for n in 0..MAX_SOCKETS_PER_ROOM {
+        let (_handle, socket) = running
+            .state
+            .registry
+            .open_socket(&code)
+            .await
+            .expect("socket under the limit");
+        if n == 0 {
+            socket.host_joined();
+        }
+        sockets.push(socket);
+    }
+
+    let mut ws = connect(&running.addr).await;
+    send(&mut ws, &display_join(&code)).await;
+    let error = recv_until(&mut ws, |msg| matches!(msg, ServerMsg::Error { .. })).await;
+    assert!(
+        matches!(
+            error,
+            ServerMsg::Error {
+                code: ErrorCode::RoomFull,
+                ..
+            }
+        ),
+        "expected room_full once the room was at its socket limit, got {error:?}"
+    );
+    assert_closed(&mut ws).await;
+
+    drop(sockets.pop());
+    let mut ws = join(&running.addr, &display_join(&code)).await;
+    send(&mut ws, &ClientMsg::Ping).await;
+    recv_until(&mut ws, |msg| matches!(msg, ServerMsg::Pong)).await;
     drop(sockets);
 }
