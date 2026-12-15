@@ -9,9 +9,12 @@
 //! Creation retains at most [`MAX_LIVE_ROOMS`] rooms, at most
 //! [`MAX_ROOMS_PER_CLIENT`] of them created by one [`ClientAddress`], and draws
 //! at most [`MAX_JOIN_CODE_ATTEMPTS`] join codes. Past any limit it retains
-//! nothing. Each retained room holds at most [`MAX_SOCKETS_PER_ROOM`]
-//! concurrently open sockets; a further join to a room at that limit is
-//! refused and attaches nothing.
+//! nothing. A further join to a room that already holds
+//! [`MAX_SOCKETS_PER_ROOM`] open sockets is refused and attaches nothing,
+//! unless it presents the room's host token. That join is attached even when
+//! the room is already full, so the host cannot be locked out, and the count
+//! can stand above the limit while that socket is open. A missing or
+//! different token gets no exception.
 //!
 //! One watcher per retained room checks the first of three deadlines:
 //!
@@ -72,15 +75,18 @@ pub const MAX_ROOMS_PER_CLIENT: usize = 8;
 pub const MAX_JOIN_CODE_ATTEMPTS: usize = 32;
 
 /// Concurrently open sockets one room may have. A further join to a room at
-/// this limit is refused and attaches nothing; it can join again once one of
-/// the room's sockets closes.
+/// this limit is refused and attaches nothing, unless it presents the room's
+/// host token. That join is attached anyway, and it can take the count above
+/// this limit for as long as the socket stays open. Any other join can try
+/// again once one of the room's sockets closes.
 ///
 /// The roster holds at most 64 players
 /// ([`MAX_ROSTER_PLAYERS`](crate::state::MAX_ROSTER_PLAYERS)), so a full
 /// party needs those players' sockets plus the host and
 /// display, with room left for a reconnect whose old socket has not closed
 /// yet. Twice the roster cap covers that without letting one room hold
-/// unbounded sockets.
+/// unbounded sockets. The host-token exception is only the room's own token,
+/// not a second quota.
 pub const MAX_SOCKETS_PER_ROOM: usize = 128;
 
 /// How long a room may have zero sockets before it is removed. It is also the
@@ -115,6 +121,9 @@ pub struct Registry {
 struct RetainedRoom {
     handle: RoomHandle,
     creator: ClientAddress,
+    /// Secret issued at creation. Compared with a join's token before the
+    /// socket cap, under the same write lock as the count.
+    host_token: String,
     /// Unique among the rooms this registry has created.
     serial: u64,
     sockets: usize,
@@ -134,10 +143,12 @@ impl RetainedRoom {
         self.serial == room.serial
     }
 
-    /// Attach one socket, unless the room already holds
-    /// [`MAX_SOCKETS_PER_ROOM`]. A refused attach changes nothing.
-    fn try_attach_socket(&mut self) -> bool {
-        if self.sockets >= MAX_SOCKETS_PER_ROOM {
+    /// Attach one socket. A join that presents this room's host token is
+    /// attached even at [`MAX_SOCKETS_PER_ROOM`]; any other join is refused
+    /// at that limit and changes nothing.
+    fn try_attach_socket(&mut self, host_token: Option<&str>) -> bool {
+        let presents_host_token = host_token.is_some_and(|token| self.host_token == token);
+        if self.sockets >= MAX_SOCKETS_PER_ROOM && !presents_host_token {
             return false;
         }
         self.sockets += 1;
@@ -204,7 +215,8 @@ pub enum OpenSocketError {
     /// No room with the given join code is retained.
     #[error("no room with that code")]
     UnknownRoom,
-    /// The room already holds [`MAX_SOCKETS_PER_ROOM`] open sockets.
+    /// The room already holds [`MAX_SOCKETS_PER_ROOM`] open sockets, and the
+    /// join did not present that room's host token.
     #[error("too many open sockets in this room")]
     AtSocketLimit,
 }
@@ -311,6 +323,7 @@ impl Registry {
                 RetainedRoom {
                     handle,
                     creator,
+                    host_token: host_token.clone(),
                     serial,
                     sockets: 0,
                     host_joined: false,
@@ -336,19 +349,23 @@ impl Registry {
     }
 
     /// Attach one socket to a live room. The returned guard is that socket:
-    /// drop it when the connection ends. Attaches nothing when the code is
+    /// drop it when the connection ends. `host_token` is the token on the
+    /// joining message, if it sent one. Attaches nothing when the code is
     /// not retained ([`OpenSocketError::UnknownRoom`]) or the room already
-    /// holds [`MAX_SOCKETS_PER_ROOM`] open sockets
-    /// ([`OpenSocketError::AtSocketLimit`]); the check and the count happen
-    /// under the same write lock, so concurrent joins cannot both take the
-    /// last place.
+    /// holds [`MAX_SOCKETS_PER_ROOM`] open sockets and `host_token` is not
+    /// that room's ([`OpenSocketError::AtSocketLimit`]). The token check and
+    /// the count happen under the same write lock, so a full room cannot
+    /// refuse its own host and concurrent joins cannot both take the last
+    /// place. A wrong or missing token is not attached past the cap; the
+    /// room actor still decides whether a host join is authorized.
     pub async fn open_socket(
         self: &Arc<Self>,
         code: &str,
+        host_token: Option<&str>,
     ) -> Result<(RoomHandle, LiveSocket), OpenSocketError> {
         let mut rooms = self.write();
         let room = rooms.get_mut(code).ok_or(OpenSocketError::UnknownRoom)?;
-        if !room.try_attach_socket() {
+        if !room.try_attach_socket(host_token) {
             return Err(OpenSocketError::AtSocketLimit);
         }
         let handle = room.handle.clone();
@@ -551,7 +568,7 @@ mod tests {
     /// Attach a socket and record its acknowledged host join, as the
     /// connection handler does once the room answers a host with `joined`.
     async fn open_host_socket(reg: &Arc<Registry>, code: &str) -> (RoomHandle, LiveSocket) {
-        let (handle, socket) = reg.open_socket(code).await.unwrap();
+        let (handle, socket) = reg.open_socket(code, None).await.unwrap();
         socket.host_joined();
         (handle, socket)
     }
@@ -564,7 +581,7 @@ mod tests {
             let (_handle, first) = open_host_socket(reg, code).await;
             sockets.push(first);
             for _ in 1..count {
-                let (_handle, socket) = reg.open_socket(code).await.unwrap();
+                let (_handle, socket) = reg.open_socket(code, None).await.unwrap();
                 sockets.push(socket);
             }
         }
@@ -574,7 +591,7 @@ mod tests {
     /// The next socket for `code` is refused at the room's socket limit.
     async fn assert_at_socket_limit(reg: &Arc<Registry>, code: &str) {
         let err = reg
-            .open_socket(code)
+            .open_socket(code, None)
             .await
             .err()
             .expect("a socket past the limit");
@@ -721,7 +738,7 @@ mod tests {
         let mut sockets = fill_sockets(&reg, &created.code, MAX_SOCKETS_PER_ROOM).await;
         assert_at_socket_limit(&reg, &created.code).await;
         let unknown = reg
-            .open_socket("ZZZZ")
+            .open_socket("ZZZZ", None)
             .await
             .err()
             .expect("a socket for a missing room");
@@ -730,7 +747,7 @@ mod tests {
 
         drop(sockets.pop());
         let (_handle, _replacement) = reg
-            .open_socket(&created.code)
+            .open_socket(&created.code, None)
             .await
             .expect("closing a socket frees its place");
         // The replacement took the freed place, so the room is full again.
@@ -746,7 +763,7 @@ mod tests {
 
         let other = reg.create_room(address(1), sets(), None).await.unwrap();
         let (_handle, _socket) = reg
-            .open_socket(&other.code)
+            .open_socket(&other.code, None)
             .await
             .expect("another room is under its own socket limit");
         drop(sockets);
@@ -761,7 +778,9 @@ mod tests {
         for _ in 0..16 {
             let reg = Arc::clone(&reg);
             let code = created.code.clone();
-            attempts.push(tokio::spawn(async move { reg.open_socket(&code).await }));
+            attempts.push(tokio::spawn(
+                async move { reg.open_socket(&code, None).await },
+            ));
         }
         let mut opened = 0;
         let mut refused = 0;
@@ -803,7 +822,7 @@ mod tests {
     async fn the_creation_deadline_counts_from_creation_even_if_the_watcher_has_not_run() {
         let reg = Registry::new();
         let created = reg.create_room(address(0), sets(), None).await.unwrap();
-        let (handle, _socket) = reg.open_socket(&created.code).await.unwrap();
+        let (handle, _socket) = reg.open_socket(&created.code, None).await.unwrap();
 
         // No spawned task has polled yet. Move time to the creation deadline.
         tokio::time::advance(IDLE_WITHOUT_SOCKET).await;
@@ -818,7 +837,7 @@ mod tests {
     async fn a_late_host_acknowledgement_cannot_cancel_creation_expiry() {
         let reg = Registry::new();
         let created = reg.create_room(address(0), sets(), None).await.unwrap();
-        let (handle, socket) = reg.open_socket(&created.code).await.unwrap();
+        let (handle, socket) = reg.open_socket(&created.code, None).await.unwrap();
 
         std::thread::sleep(IDLE_WITHOUT_SOCKET + Duration::from_millis(25));
         socket.host_joined();
@@ -835,7 +854,7 @@ mod tests {
         let created = reg.create_room(address(0), sets(), None).await.unwrap();
         // Like a connection, the test holds its own handle while its socket
         // stays attached.
-        let (handle, _socket) = reg.open_socket(&created.code).await.unwrap();
+        let (handle, _socket) = reg.open_socket(&created.code, None).await.unwrap();
         until_removed(&reg, &created.code).await;
         assert_eq!(reg.count().await, 0);
         assert_actor_stopped(&handle).await;
@@ -849,7 +868,7 @@ mod tests {
             .unwrap();
         // No host join, so the creation deadline removes it with this socket
         // still attached.
-        let (removed_handle, removed_socket) = reg.open_socket("ABCD").await.unwrap();
+        let (removed_handle, removed_socket) = reg.open_socket("ABCD", None).await.unwrap();
         until_removed(&reg, "ABCD").await;
         assert_actor_stopped(&removed_handle).await;
 
@@ -902,7 +921,7 @@ mod tests {
         let first_deadline = Instant::now() + IDLE_WITHOUT_SOCKET;
 
         tokio::time::sleep(IDLE_WITHOUT_SOCKET / 2).await;
-        let (_, second) = reg.open_socket(&code).await.unwrap();
+        let (_, second) = reg.open_socket(&code, None).await.unwrap();
         drop(second);
         let second_deadline = Instant::now() + IDLE_WITHOUT_SOCKET;
 
@@ -924,7 +943,7 @@ mod tests {
         let created = reg.create_room(address(0), sets(), None).await.unwrap();
         let code = created.code.clone();
         let (handle, first) = open_host_socket(&reg, &code).await;
-        let (_second, second) = reg.open_socket(&code).await.unwrap();
+        let (_second, second) = reg.open_socket(&code, None).await.unwrap();
         drop(first);
         tokio::time::sleep(IDLE_WITHOUT_SOCKET + Duration::from_millis(10)).await;
         assert!(reg.get(&code).await.is_some());

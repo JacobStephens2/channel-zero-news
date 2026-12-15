@@ -803,3 +803,46 @@ async fn a_room_at_its_socket_limit_refuses_further_joins_until_a_socket_closes(
     let mut ann = Connection::admit(&registry, join(&room, Role::Player, Some("Ann"))).await;
     ann.barrier().await;
 }
+
+#[tokio::test]
+async fn a_full_room_of_displays_admits_its_host_token_and_refuses_other_joins() {
+    let (registry, room) = room().await;
+    // Acknowledge the host so the creation deadline does not remove the room,
+    // then leave. The 128 open sockets are displays, and the host reconnects.
+    let mut host = Connection::admit(&registry, join(&room, Role::Host, None)).await;
+    let mut displays = Vec::new();
+    for _ in 1..MAX_SOCKETS_PER_ROOM {
+        displays.push(Connection::admit(&registry, join(&room, Role::Display, None)).await);
+    }
+    host.input.take();
+    host.ended().await;
+    displays.push(Connection::admit(&registry, join(&room, Role::Display, None)).await);
+
+    // A missing or invalid host token gets no exception, and neither does a
+    // player join that does not carry the token.
+    for token in [None, Some("not-the-host-token".into())] {
+        let mut refused = Connection::start(&registry);
+        refused
+            .send(ClientMsg::JoinRoom {
+                code: room.code.clone(),
+                role: Role::Host,
+                name: None,
+                token,
+            })
+            .await;
+        assert_error(refused.recv().await, ErrorCode::RoomFull);
+        refused.ended().await;
+    }
+    let mut player = Connection::start(&registry);
+    player.send(join(&room, Role::Player, Some("Ann"))).await;
+    assert_error(player.recv().await, ErrorCode::RoomFull);
+    player.ended().await;
+
+    let mut host = Connection::admit(&registry, join(&room, Role::Host, None)).await;
+    host.barrier().await;
+
+    let mut refused = Connection::start(&registry);
+    refused.send(join(&room, Role::Display, None)).await;
+    assert_error(refused.recv().await, ErrorCode::RoomFull);
+    refused.ended().await;
+}

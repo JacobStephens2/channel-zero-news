@@ -68,10 +68,12 @@ where
         }
         _ => return,
     };
-    let ClientMsg::JoinRoom { code, .. } = &join else {
+    let ClientMsg::JoinRoom { code, token, .. } = &join else {
         unreachable!()
     };
-    let (handle, socket) = match registry.open_socket(code).await {
+    // Checked before the cap, while the room actor still authorizes the join.
+    // A full room otherwise refuses its host along with everyone else.
+    let (handle, socket) = match registry.open_socket(code, token.as_deref()).await {
         Ok(opened) => opened,
         Err(refusal) => {
             let refusal = match refusal {

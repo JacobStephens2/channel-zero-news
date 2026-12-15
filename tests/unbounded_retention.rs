@@ -264,7 +264,7 @@ async fn create_past_the_cap_returns_unavailable_and_retains_nothing() {
         let (handle, socket) = running
             .state
             .registry
-            .open_socket(&room.code)
+            .open_socket(&room.code, None)
             .await
             .expect("socket under the cap");
         // As the connection handler does once a host join is acknowledged.
@@ -381,7 +381,7 @@ async fn a_room_at_its_socket_limit_refuses_a_websocket_join_until_a_socket_clos
         let (_handle, socket) = running
             .state
             .registry
-            .open_socket(&code)
+            .open_socket(&code, None)
             .await
             .expect("socket under the limit");
         if n == 0 {
