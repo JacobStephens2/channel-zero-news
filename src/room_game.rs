@@ -8,7 +8,6 @@
 mod performance_deck;
 
 use performance_deck::{CurrentSlide, PerformanceDeck, SlideMove};
-use serde::{Deserialize, Serialize};
 
 use crate::protocol::{ClientMsg, ErrorCode, PlayerStatus, Role, RoomSnapshot, ServerMsg};
 use crate::state::{
@@ -153,18 +152,7 @@ impl RoomGame {
             ClientMsg::StartGame => match require_host(role) {
                 Err(r) => r,
                 Ok(()) => match state.start_game() {
-                    Ok((current, entries)) => Reaction {
-                        broadcasts: vec![
-                            ServerMsg::GameStarted {
-                                total_slides: current.total,
-                            },
-                            slide_changed(current),
-                            room_state(state),
-                        ],
-                        // The round's responses are now final — persist them.
-                        effects: vec![Effect::SaveFinalResponses(entries)],
-                        ..Reaction::default()
-                    },
+                    Ok(reaction) => reaction,
                     Err(e) => Reaction::direct_only(transition_error(e).into()),
                 },
             },
@@ -177,8 +165,6 @@ impl RoomGame {
 
             ClientMsg::ArchiveRound => match require_host(role) {
                 Err(r) => r,
-                // The returned snapshot is what the persistence layer (M5) writes;
-                // here we just transition and broadcast the new state.
                 Ok(()) => match state.archive_round() {
                     Ok(entries) => Reaction {
                         broadcasts: vec![room_state(state)],
@@ -195,7 +181,6 @@ impl RoomGame {
 }
 
 /// A player's submitted answers, aligned to their assigned prompt set.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 struct Responses {
     /// One response per prompt in the assigned set (same length, same order).
     items: Vec<String>,
@@ -203,31 +188,100 @@ struct Responses {
     signoff: String,
 }
 
-/// A roster entry. In the original PHP app a row in `tblResponses` *was* the
-/// player; here a player carries their assignment and (once submitted) answers.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Player {
+struct AssignedPlayer {
     name: String,
-    /// Assigned when the room moves to `Collecting`.
-    prompt_set_id: Option<i64>,
-    /// The teammate this player writes *for* (ring assignment). Set on collect.
-    partner: Option<String>,
-    /// `Some` once the player has submitted.
+    partner: String,
+    /// Index of the first matching ID in the immutable room catalog.
+    prompt_set_index: usize,
     responses: Option<Responses>,
 }
 
-impl Player {
-    fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            prompt_set_id: None,
-            partner: None,
-            responses: None,
+impl AssignedPlayer {
+    fn prompt_set<'a>(&self, catalog: &'a [PromptSet]) -> &'a PromptSet {
+        &catalog[self.prompt_set_index]
+    }
+}
+
+struct FinalizedRound {
+    entries: Vec<ArchivedEntry>,
+    deck: PerformanceDeck,
+}
+
+enum Round {
+    Lobby(Vec<String>),
+    Collecting(Vec<AssignedPlayer>),
+    Performing(FinalizedRound),
+    Archived(FinalizedRound),
+}
+
+impl Round {
+    fn phase(&self) -> Phase {
+        match self {
+            Self::Lobby(_) => Phase::Lobby,
+            Self::Collecting(_) => Phase::Collecting,
+            Self::Performing(_) => Phase::Performing,
+            Self::Archived(_) => Phase::Archived,
         }
     }
 
-    fn submitted(&self) -> bool {
-        self.responses.is_some()
+    fn wrong_phase(&self) -> TransitionError {
+        TransitionError::WrongPhase {
+            phase: self.phase(),
+        }
+    }
+
+    fn player_statuses(&self) -> Vec<PlayerStatus> {
+        match self {
+            Self::Lobby(names) => names
+                .iter()
+                .map(|name| PlayerStatus {
+                    name: name.clone(),
+                    submitted: false,
+                })
+                .collect(),
+            Self::Collecting(players) => players
+                .iter()
+                .map(|player| PlayerStatus {
+                    name: player.name.clone(),
+                    submitted: player.responses.is_some(),
+                })
+                .collect(),
+            Self::Performing(round) | Self::Archived(round) => round
+                .entries
+                .iter()
+                .map(|entry| PlayerStatus {
+                    name: entry.name.clone(),
+                    submitted: true,
+                })
+                .collect(),
+        }
+    }
+
+    fn slide_position(&self, catalog: &[PromptSet]) -> (usize, usize) {
+        match self {
+            Self::Lobby(names) => (
+                0,
+                performance_deck::projected_length(names.iter().map(|_| 0)),
+            ),
+            Self::Collecting(players) => {
+                let prompt_counts = players
+                    .iter()
+                    .map(|player| player.prompt_set(catalog).prompts.len());
+                (0, performance_deck::projected_length(prompt_counts))
+            }
+            Self::Performing(round) | Self::Archived(round) => {
+                let current = round.deck.current();
+                (current.index, current.total)
+            }
+        }
+    }
+
+    fn current_controller(&self) -> Option<&str> {
+        match self {
+            Self::Lobby(names) => (!names.is_empty()).then_some(""),
+            Self::Collecting(players) => players.first().map(|player| player.partner.as_str()),
+            Self::Performing(round) | Self::Archived(round) => round.deck.current().controller,
+        }
     }
 }
 
@@ -259,80 +313,43 @@ enum TransitionError {
     SlideOutOfRange(usize),
     #[error("expected {expected} responses but got {got}")]
     ResponseCountMismatch { expected: usize, got: usize },
-    #[error("player '{0}' has no assigned prompt set")]
-    NoAssignment(String),
 }
 
 /// The authoritative state of one room.
-#[derive(Clone, Debug)]
 struct GameState {
     code: String,
-    phase: Phase,
-    players: Vec<Player>,
     /// Prompt sets available to this room (loaded from the DB at room creation).
     prompt_sets: Vec<PromptSet>,
-    /// Finalized at the start of a performance and retained through archive.
-    performance_deck: Option<PerformanceDeck>,
+    round: Round,
 }
 
 impl GameState {
     fn new(code: impl Into<String>, prompt_sets: Vec<PromptSet>) -> Self {
         Self {
             code: code.into(),
-            phase: Phase::Lobby,
-            players: Vec::new(),
             prompt_sets,
-            performance_deck: None,
+            round: Round::Lobby(Vec::new()),
         }
-    }
-
-    fn require_phase(&self, phase: Phase) -> Result<(), TransitionError> {
-        if self.phase == phase {
-            Ok(())
-        } else {
-            Err(TransitionError::WrongPhase { phase: self.phase })
-        }
-    }
-
-    fn player_index(&self, name: &str) -> Option<usize> {
-        self.players.iter().position(|p| p.name == name)
-    }
-
-    fn assigned_prompts(&self, player: &Player) -> &[String] {
-        player
-            .prompt_set_id
-            .and_then(|id| self.prompt_sets.iter().find(|set| set.id == id))
-            .map_or(&[], |set| set.prompts.as_slice())
     }
 
     // ----- roster management (Lobby only) -------------------------------------
 
-    /// Add a player to the roster. Allowed only while in the Lobby so that the
-    /// roster, and therefore the partner ring and assignments, is fixed once
-    /// submissions open. The name is capped at [`MAX_PLAYER_NAME_CHARS`] and
-    /// the roster at [`MAX_ROSTER_PLAYERS`]; host adds and player joins both
-    /// come through here.
     fn add_player(&mut self, name: &str) -> Result<(), TransitionError> {
-        self.require_phase(Phase::Lobby)?;
-        if name.chars().count() > MAX_PLAYER_NAME_CHARS {
-            return Err(TransitionError::NameTooLong);
-        }
-        if self.player_index(name).is_some() {
-            return Err(TransitionError::DuplicatePlayer(name.to_string()));
-        }
-        if self.players.len() >= MAX_ROSTER_PLAYERS {
-            return Err(TransitionError::RosterFull);
-        }
-        self.players.push(Player::new(name));
-        Ok(())
+        let Round::Lobby(names) = &mut self.round else {
+            return Err(self.round.wrong_phase());
+        };
+        add_lobby_player(names, name)
     }
 
     fn remove_player(&mut self, name: &str) -> Result<(), TransitionError> {
-        self.require_phase(Phase::Lobby)?;
-        let idx = self
-            .player_index(name)
+        let Round::Lobby(names) = &mut self.round else {
+            return Err(self.round.wrong_phase());
+        };
+        let index = names
+            .iter()
+            .position(|existing| existing == name)
             .ok_or_else(|| TransitionError::UnknownPlayer(name.to_string()))?;
-        self.players.remove(idx);
+        names.remove(index);
         Ok(())
     }
 
@@ -342,26 +359,35 @@ impl GameState {
     /// available sets) and their partner (the next player in the ring), and
     /// open submissions.
     fn start_collecting(&mut self) -> Result<(), TransitionError> {
-        self.require_phase(Phase::Lobby)?;
-        if self.players.is_empty() {
+        let Round::Lobby(names) = &self.round else {
+            return Err(self.round.wrong_phase());
+        };
+        if names.is_empty() {
             return Err(TransitionError::NoPlayers);
         }
         if self.prompt_sets.is_empty() {
             return Err(TransitionError::NoPromptSets);
         }
 
-        let n = self.players.len();
-        let names: Vec<String> = self.players.iter().map(|p| p.name.clone()).collect();
-        let set_ids: Vec<i64> = self.prompt_sets.iter().map(|s| s.id).collect();
-
-        for (i, player) in self.players.iter_mut().enumerate() {
-            player.prompt_set_id = Some(set_ids[i % set_ids.len()]);
-            // Ring: each player writes for the next; the last writes for the first.
-            player.partner = Some(names[(i + 1) % n].clone());
-            player.responses = None;
-        }
-
-        self.phase = Phase::Collecting;
+        let players = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let slot = index % self.prompt_sets.len();
+                let id = self.prompt_sets[slot].id;
+                let prompt_set_index = self.prompt_sets[..slot]
+                    .iter()
+                    .position(|set| set.id == id)
+                    .unwrap_or(slot);
+                AssignedPlayer {
+                    name: name.clone(),
+                    partner: names[(index + 1) % names.len()].clone(),
+                    prompt_set_index,
+                    responses: None,
+                }
+            })
+            .collect();
+        self.round = Round::Collecting(players);
         Ok(())
     }
 
@@ -376,16 +402,15 @@ impl GameState {
         items: Vec<String>,
         signoff: String,
     ) -> Result<(), TransitionError> {
-        self.require_phase(Phase::Collecting)?;
-        let idx = self
-            .player_index(name)
+        let Round::Collecting(players) = &mut self.round else {
+            return Err(self.round.wrong_phase());
+        };
+        let player = players
+            .iter_mut()
+            .find(|player| player.name == name)
             .ok_or_else(|| TransitionError::UnknownPlayer(name.to_string()))?;
 
-        let player = &self.players[idx];
-        if player.prompt_set_id.is_none() {
-            return Err(TransitionError::NoAssignment(name.to_string()));
-        }
-        let expected = self.assigned_prompts(player).len();
+        let expected = player.prompt_set(&self.prompt_sets).prompts.len();
         if items.len() != expected {
             return Err(TransitionError::ResponseCountMismatch {
                 expected,
@@ -402,93 +427,103 @@ impl GameState {
             return Err(TransitionError::SignoffTooLong);
         }
 
-        self.players[idx].responses = Some(Responses { items, signoff });
+        player.responses = Some(Responses { items, signoff });
         Ok(())
-    }
-
-    fn submitted_count(&self) -> usize {
-        self.players.iter().filter(|p| p.submitted()).count()
-    }
-
-    fn all_submitted(&self) -> bool {
-        !self.players.is_empty() && self.players.iter().all(|p| p.submitted())
     }
 
     // ----- Collecting -> Performing -------------------------------------------
 
-    fn start_game(&mut self) -> Result<(CurrentSlide<'_>, Vec<ArchivedEntry>), TransitionError> {
-        self.require_phase(Phase::Collecting)?;
-        if !self.all_submitted() {
+    fn start_game(&mut self) -> Result<Reaction, TransitionError> {
+        let Round::Collecting(players) = &self.round else {
+            return Err(self.round.wrong_phase());
+        };
+        if players.is_empty() || players.iter().any(|player| player.responses.is_none()) {
             return Err(TransitionError::NotAllSubmitted);
         }
-        let entries = self.round_entries();
-        let deck = self.performance_deck.insert(PerformanceDeck::new(&entries));
-        self.phase = Phase::Performing;
-        Ok((deck.current(), entries))
+        let entries: Vec<_> = players
+            .iter()
+            .map(|player| {
+                let set = player.prompt_set(&self.prompt_sets);
+                let responses = player
+                    .responses
+                    .as_ref()
+                    .expect("all players have submitted");
+                ArchivedEntry {
+                    name: player.name.clone(),
+                    partner: Some(player.partner.clone()),
+                    prompt_set_id: Some(set.id),
+                    prompts: set.prompts.clone(),
+                    responses: responses.items.clone(),
+                    signoff: responses.signoff.clone(),
+                }
+            })
+            .collect();
+        let deck = PerformanceDeck::new(&entries);
+        let current = deck.current();
+        let started = ServerMsg::GameStarted {
+            total_slides: current.total,
+        };
+        let slide = slide_changed(current);
+        let effect = Effect::SaveFinalResponses(entries.clone());
+        self.round = Round::Performing(FinalizedRound { entries, deck });
+        Ok(Reaction {
+            broadcasts: vec![started, slide, room_state(self)],
+            effects: vec![effect],
+            ..Reaction::default()
+        })
     }
 
     // ----- carousel control (Performing) --------------------------------------
 
     fn navigate(&mut self, movement: SlideMove) -> Result<CurrentSlide<'_>, TransitionError> {
-        self.require_phase(Phase::Performing)?;
-        self.performance_deck
-            .as_mut()
-            .expect("a performing round has a finalized deck")
-            .navigate(movement)
-    }
-
-    fn current_controller(&self) -> Option<&str> {
-        match &self.performance_deck {
-            Some(deck) => deck.current().controller,
-            None => performance_deck::projected_controller(&self.players),
+        match &mut self.round {
+            Round::Performing(round) => round.deck.navigate(movement),
+            other => Err(other.wrong_phase()),
         }
     }
 
     // ----- archive + reset ----------------------------------------------------
 
-    /// Snapshot every player's answers paired with the prompts they answered.
-    /// This is the durable artifact the persistence layer writes — both for a
-    /// round's finalized responses and for the archive.
-    fn round_entries(&self) -> Vec<ArchivedEntry> {
-        self.players
-            .iter()
-            .map(|p| {
-                let responses = p.responses.clone().unwrap_or_default();
-                ArchivedEntry {
-                    name: p.name.clone(),
-                    partner: p.partner.clone(),
-                    prompt_set_id: p.prompt_set_id,
-                    prompts: self.assigned_prompts(p).to_vec(),
-                    responses: responses.items,
-                    signoff: responses.signoff,
-                }
-            })
-            .collect()
-    }
-
-    /// Snapshot the round and move the room to `Archived`.
+    /// Preserve the finalized round and its slide cursor through archive.
     fn archive_round(&mut self) -> Result<Vec<ArchivedEntry>, TransitionError> {
-        self.require_phase(Phase::Performing)?;
-        let entries = self.round_entries();
-        self.phase = Phase::Archived;
-        Ok(entries)
+        match std::mem::replace(&mut self.round, Round::Lobby(Vec::new())) {
+            Round::Performing(round) => {
+                let entries = round.entries.clone();
+                self.round = Round::Archived(round);
+                Ok(entries)
+            }
+            other => {
+                let error = other.wrong_phase();
+                self.round = other;
+                Err(error)
+            }
+        }
     }
 
     /// Start a fresh round: clear the roster and return to the Lobby. Allowed
     /// only after a round has been archived (mirrors archive-then-new-round).
     fn new_round(&mut self) -> Result<(), TransitionError> {
-        self.require_phase(Phase::Archived)?;
-        self.reset();
+        if !matches!(self.round, Round::Archived(_)) {
+            return Err(self.round.wrong_phase());
+        }
+        self.round = Round::Lobby(Vec::new());
         Ok(())
     }
+}
 
-    /// Wipe the slate from any phase back to an empty Lobby (the host's
-    /// "delete all" control).
-    fn reset(&mut self) {
-        self.players.clear();
-        self.performance_deck = None;
-        self.phase = Phase::Lobby;
+/// Host adds and self-registration share the Lobby's roster limits.
+fn add_lobby_player(names: &mut Vec<String>, name: &str) -> Result<(), TransitionError> {
+    if name.chars().count() > MAX_PLAYER_NAME_CHARS {
+        return Err(TransitionError::NameTooLong);
     }
+    if names.iter().any(|existing| existing == name) {
+        return Err(TransitionError::DuplicatePlayer(name.to_string()));
+    }
+    if names.len() >= MAX_ROSTER_PLAYERS {
+        return Err(TransitionError::RosterFull);
+    }
+    names.push(name.to_string());
+    Ok(())
 }
 
 /// Validate a join, self-register a new lobby player, and capture the snapshot
@@ -507,35 +542,28 @@ fn join(
         });
     }
 
-    // Self-registration: a player who is not on the roster yet is added while
-    // the room is still in the lobby. `add_player` enforces the shared
-    // name-length and roster-size limits; if it rejects that new name, the
-    // join returns that error instead of succeeding. Joining a name already
-    // on the roster, or any join that does not add a name, stays a normal
-    // join. Once submissions are open the roster stays locked so the partner
-    // ring and assignments stay consistent.
-    let mut self_added = false;
-    if requested == Role::Player {
-        if let Some(n) = join_name.as_deref() {
-            let on_roster = state.players.iter().any(|p| p.name == n);
-            if !on_roster && state.phase == Phase::Lobby {
-                match state.add_player(n) {
-                    Ok(()) => self_added = true,
-                    Err(e) => return Reaction::join_rejected(transition_error(e)),
-                }
+    let self_added = match (&mut state.round, requested, join_name.as_deref()) {
+        (Round::Lobby(names), Role::Player, Some(name))
+            if !names.iter().any(|existing| existing == name) =>
+        {
+            if let Err(e) = add_lobby_player(names, name) {
+                return Reaction::join_rejected(transition_error(e));
             }
+            true
         }
-    }
+        _ => false,
+    };
 
     let snapshot = [room_state(state), progress(state)];
-    let final_event = match (state.phase, requested) {
-        (Phase::Collecting, Role::Player) => {
-            join_name.as_deref().and_then(|n| assignment(state, n))
-        }
-        (Phase::Performing, _) => state
-            .performance_deck
-            .as_ref()
-            .map(|deck| slide_changed(deck.current())),
+    let final_event = match (&state.round, requested) {
+        (Round::Collecting(players), Role::Player) => join_name.as_deref().and_then(|name| {
+            let player = players.iter().find(|player| player.name == name)?;
+            Some(ServerMsg::Assignment {
+                partner: player.partner.clone(),
+                prompts: player.prompt_set(&state.prompt_sets).prompts.clone(),
+            })
+        }),
+        (Round::Performing(round), _) => Some(slide_changed(round.deck.current())),
         _ => None,
     };
 
@@ -583,7 +611,7 @@ fn may_control(state: &GameState, role: Role, name: Option<&str>) -> bool {
     if role.is_host() {
         return true;
     }
-    role == Role::Player && name.is_some() && name == state.current_controller()
+    role == Role::Player && name.is_some() && name == state.round.current_controller()
 }
 
 /// Run a carousel move (host or the current reader), broadcasting the change.
@@ -651,37 +679,12 @@ fn require_host(role: Role) -> Result<(), Reaction> {
 // Message builders
 // ---------------------------------------------------------------------------
 
-fn statuses(state: &GameState) -> Vec<PlayerStatus> {
-    state
-        .players
-        .iter()
-        .map(|p| PlayerStatus {
-            name: p.name.clone(),
-            submitted: p.submitted(),
-        })
-        .collect()
-}
-
 fn snapshot(state: &GameState) -> RoomSnapshot {
-    let (current_slide, total_slides) = match &state.performance_deck {
-        Some(deck) => {
-            let current = deck.current();
-            (current.index, current.total)
-        }
-        None => (
-            0,
-            performance_deck::projected_length(
-                state
-                    .players
-                    .iter()
-                    .map(|player| state.assigned_prompts(player).len()),
-            ),
-        ),
-    };
+    let (current_slide, total_slides) = state.round.slide_position(&state.prompt_sets);
     RoomSnapshot {
         code: state.code.clone(),
-        phase: state.phase,
-        players: statuses(state),
+        phase: state.round.phase(),
+        players: state.round.player_statuses(),
         current_slide,
         total_slides,
     }
@@ -694,10 +697,11 @@ fn room_state(state: &GameState) -> ServerMsg {
 }
 
 fn progress(state: &GameState) -> ServerMsg {
+    let players = state.round.player_statuses();
     ServerMsg::SubmissionProgress {
-        submitted: state.submitted_count(),
-        total: state.players.len(),
-        players: statuses(state),
+        submitted: players.iter().filter(|player| player.submitted).count(),
+        total: players.len(),
+        players,
     }
 }
 
@@ -708,14 +712,6 @@ fn slide_changed(current: CurrentSlide<'_>) -> ServerMsg {
         slide: current.slide.clone(),
         controller: current.controller.map(str::to_owned),
     }
-}
-
-/// Build a player's targeted assignment message, if they have one.
-fn assignment(state: &GameState, name: &str) -> Option<ServerMsg> {
-    let player = state.players.iter().find(|p| p.name == name)?;
-    let partner = player.partner.clone()?;
-    let prompts = state.assigned_prompts(player).to_vec();
-    Some(ServerMsg::Assignment { partner, prompts })
 }
 
 fn transition_error(e: TransitionError) -> IntentRejection {

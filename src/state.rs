@@ -66,8 +66,8 @@ pub enum Slide {
     Blank,
 }
 
-/// One player's responses captured at archive time, paired with the prompts
-/// they answered — the durable artifact persisted to the archive table.
+/// One player's responses captured at performance start, paired with the prompts
+/// they answered. Both durable writes use this entry.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArchivedEntry {
     pub name: String,
