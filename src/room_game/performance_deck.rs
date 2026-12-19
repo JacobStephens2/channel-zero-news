@@ -1,11 +1,10 @@
-use super::{Player, TransitionError};
+use super::TransitionError;
 use crate::state::{ArchivedEntry, Slide};
 
 const FRAMING_SLIDES: usize = 3;
 const SEGMENT_SLIDES: usize = 3;
 
 /// The finalized slides and their cursor for one round.
-#[derive(Clone, Debug)]
 pub(super) struct PerformanceDeck {
     slides: Vec<Slide>,
     index: usize,
@@ -102,12 +101,6 @@ pub(super) fn projected_length(prompt_counts: impl Iterator<Item = usize>) -> us
         + prompt_counts
             .map(|count| SEGMENT_SLIDES + count)
             .sum::<usize>()
-}
-
-pub(super) fn projected_controller(players: &[Player]) -> Option<&str> {
-    players
-        .first()
-        .map(|player| player.partner.as_deref().unwrap_or_default())
 }
 
 fn slide_controller(slide: &Slide) -> Option<&str> {

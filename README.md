@@ -65,8 +65,12 @@ they never send state.
 
 Room game is synchronous and pure. `RoomGame::new(code, prompt_sets, host_token)`
 captures room metadata, the catalog and host credential once; `apply` is its only
-intent operation. It owns roster/round transitions, authorization, assignments,
-join replay and slides. Each `Reaction` carries ordered broadcasts and durable
+intent operation. The active phase owns the ordered roster in Lobby, assignments
+and submissions in Collecting, and the finalized entries and Performance deck in
+Performing and Archived. Starting the performance captures the entries once for
+the deck and both durable writes. Archive retains the entries and deck cursor
+until a new round opens an empty Lobby. Room game handles authorization and join
+replay from this state. Each `Reaction` carries ordered broadcasts and durable
 effects alongside a typed direct result. Ordinary replies carry ordered events,
 an accepted join carries the acknowledged role and optional name, room state,
 submission progress and any final assignment or slide, and a rejected join
