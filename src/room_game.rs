@@ -276,7 +276,10 @@ impl Round {
         }
     }
 
-    fn current_controller(&self) -> Option<&str> {
+    /// Navigation checks the controller before the phase. A populated Lobby
+    /// has an empty-string controller, so a player using that exact name
+    /// reaches the phase check.
+    fn navigation_controller(&self) -> Option<&str> {
         match self {
             Self::Lobby(names) => (!names.is_empty()).then_some(""),
             Self::Collecting(players) => players.first().map(|player| player.partner.as_str()),
@@ -338,7 +341,10 @@ impl GameState {
         let Round::Lobby(names) = &mut self.round else {
             return Err(self.round.wrong_phase());
         };
-        add_lobby_player(names, name)
+        if !register_lobby_player(names, name)? {
+            return Err(TransitionError::DuplicatePlayer(name.to_string()));
+        }
+        Ok(())
     }
 
     fn remove_player(&mut self, name: &str) -> Result<(), TransitionError> {
@@ -511,19 +517,19 @@ impl GameState {
     }
 }
 
-/// Host adds and self-registration share the Lobby's roster limits.
-fn add_lobby_player(names: &mut Vec<String>, name: &str) -> Result<(), TransitionError> {
+/// Apply the Lobby roster limits and return whether the name was added.
+fn register_lobby_player(names: &mut Vec<String>, name: &str) -> Result<bool, TransitionError> {
     if name.chars().count() > MAX_PLAYER_NAME_CHARS {
         return Err(TransitionError::NameTooLong);
     }
     if names.iter().any(|existing| existing == name) {
-        return Err(TransitionError::DuplicatePlayer(name.to_string()));
+        return Ok(false);
     }
     if names.len() >= MAX_ROSTER_PLAYERS {
         return Err(TransitionError::RosterFull);
     }
     names.push(name.to_string());
-    Ok(())
+    Ok(true)
 }
 
 /// Validate a join, self-register a new lobby player, and capture the snapshot
@@ -543,13 +549,11 @@ fn join(
     }
 
     let self_added = match (&mut state.round, requested, join_name.as_deref()) {
-        (Round::Lobby(names), Role::Player, Some(name))
-            if !names.iter().any(|existing| existing == name) =>
-        {
-            if let Err(e) = add_lobby_player(names, name) {
-                return Reaction::join_rejected(transition_error(e));
+        (Round::Lobby(names), Role::Player, Some(name)) => {
+            match register_lobby_player(names, name) {
+                Ok(added) => added,
+                Err(e) => return Reaction::join_rejected(transition_error(e)),
             }
-            true
         }
         _ => false,
     };
@@ -611,7 +615,7 @@ fn may_control(state: &GameState, role: Role, name: Option<&str>) -> bool {
     if role.is_host() {
         return true;
     }
-    role == Role::Player && name.is_some() && name == state.round.current_controller()
+    role == Role::Player && name.is_some() && name == state.round.navigation_controller()
 }
 
 /// Run a carousel move (host or the current reader), broadcasting the change.
