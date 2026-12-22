@@ -141,6 +141,25 @@ async fn create_from(
     (status, body)
 }
 
+/// Create one room from `forwarded_for` and hold its acknowledged host
+/// socket, so the room stays live against that address's quota.
+async fn create_joined_room_from(
+    running: &Running,
+    http: &reqwest::Client,
+    url: &str,
+    forwarded_for: &[u8],
+) -> Ws {
+    let (status, body) = create_from(http, url, forwarded_for).await;
+    assert!(
+        status.is_success(),
+        "create from {} status {status} body {body}",
+        forwarded_for.escape_ascii()
+    );
+    let code = body["code"].as_str().expect("created code");
+    let token = body["host_token"].as_str().expect("host token");
+    join(&running.addr, &host_join(code, token)).await
+}
+
 #[tokio::test]
 async fn three_empty_posts_are_reaped_without_a_websocket() {
     let running = spawn_server(Peers::Unknown).await;
@@ -300,14 +319,8 @@ async fn one_forwarded_address_creates_eight_rooms_then_gets_429_while_another_s
     for n in 1..=8 {
         // The client's own leading entry changes; the one Apache appends does not.
         let forwarded_for = format!("198.51.100.{n}, 203.0.113.7");
-        let (status, body) = create_from(&http, &url, forwarded_for.as_bytes()).await;
-        assert!(
-            status.is_success(),
-            "create {n} status {status} body {body}"
-        );
-        let code = body["code"].as_str().expect("created code");
-        let token = body["host_token"].as_str().expect("host token");
-        sockets.push(join(&running.addr, &host_join(code, token)).await);
+        sockets
+            .push(create_joined_room_from(&running, &http, &url, forwarded_for.as_bytes()).await);
     }
 
     let (status, body) = create_from(&http, &url, b"198.51.100.9, 203.0.113.7").await;
@@ -341,15 +354,8 @@ async fn bytes_a_client_sends_before_the_entry_apache_appends_do_not_lift_its_qu
     let http = http();
     let url = format!("http://{}/api/rooms", running.addr);
     let mut sockets = Vec::new();
-    for n in 1..=8 {
-        let (status, body) = create_from(&http, &url, b"203.0.113.7").await;
-        assert!(
-            status.is_success(),
-            "create {n} status {status} body {body}"
-        );
-        let code = body["code"].as_str().expect("created code");
-        let token = body["host_token"].as_str().expect("host token");
-        sockets.push(join(&running.addr, &host_join(code, token)).await);
+    for _ in 0..8 {
+        sockets.push(create_joined_room_from(&running, &http, &url, b"203.0.113.7").await);
     }
 
     // Apache forwards the client's own header bytes unchanged, non-ASCII
@@ -369,6 +375,49 @@ async fn bytes_a_client_sends_before_the_entry_apache_appends_do_not_lift_its_qu
         );
     }
     assert_eq!(running.state.registry.count().await, 8);
+    drop(sockets);
+}
+
+#[tokio::test]
+async fn a_forwarded_address_at_eight_rooms_creates_again_once_one_of_its_rooms_expires() {
+    let running = spawn_server(Peers::Known).await;
+    let http = http();
+    let url = format!("http://{}/api/rooms", running.addr);
+    let mut sockets = Vec::new();
+    for _ in 0..8 {
+        sockets.push(create_joined_room_from(&running, &http, &url, b"203.0.113.7").await);
+    }
+    let (status, body) = create_from(&http, &url, b"203.0.113.7").await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "body {body}"
+    );
+    assert_eq!(body["error"], "too_many_rooms");
+
+    // The limit counts live rooms: closing one room's last socket lets the
+    // idle deadline remove it, which frees that address's place.
+    let mut expiring = sockets.pop().expect("one of the eight sockets");
+    expiring.close(None).await.unwrap();
+    drop(expiring);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while running.state.registry.count().await != 7 {
+        assert!(
+            Instant::now() < deadline,
+            "the closed room was not removed, so its quota place never freed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, body) = create_from(&http, &url, b"203.0.113.7").await;
+    assert!(
+        status.is_success(),
+        "create after one room expired status {status} body {body}"
+    );
+    assert!(
+        body.get("code").is_some(),
+        "create after expiry missing code: {body}"
+    );
     drop(sockets);
 }
 
