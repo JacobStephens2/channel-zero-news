@@ -1,8 +1,9 @@
 //! The client address `POST /api/rooms` counts live rooms against.
 //!
 //! The service binds loopback behind the local Apache, which appends the
-//! address it accepted each request from to `X-Forwarded-For`
-//! (`ProxyAddHeaders` defaults on). The TCP peer decides what to trust:
+//! address it accepted each request from to `X-Forwarded-For` (each proxy
+//! vhost in `deploy/` sets `ProxyAddHeaders On`). The TCP peer decides
+//! what to trust:
 //!
 //! * A loopback peer is that Apache. The rightmost `X-Forwarded-For` entry is
 //!   the client; entries left of it came from the client itself. With no
