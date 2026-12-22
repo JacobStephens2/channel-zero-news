@@ -5,7 +5,8 @@
 
 use std::path::PathBuf;
 
-/// Directive names and On/Off values are case-insensitive in Apache.
+/// Directive and container names and On/Off values are case-insensitive
+/// in Apache.
 fn tokens(line: &str) -> Vec<String> {
     line.split_whitespace()
         .map(str::to_ascii_lowercase)
@@ -30,14 +31,14 @@ fn every_proxy_vhost_sets_proxy_add_headers_on_so_apache_appends_the_client_addr
         let name = config.file_name().unwrap().to_string_lossy();
         let mut block: Option<Vec<String>> = None;
         for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("<VirtualHost") {
+            let trimmed = line.trim().to_ascii_lowercase();
+            if trimmed.starts_with("<virtualhost") {
                 block = Some(Vec::new());
             }
             if let Some(lines) = &mut block {
                 lines.push(line.to_string());
             }
-            if trimmed.starts_with("</VirtualHost") {
+            if trimmed.starts_with("</virtualhost") {
                 let lines = block.take().expect("closing an open VirtualHost");
                 let proxies = lines.iter().any(|line| {
                     tokens(line)
