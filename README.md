@@ -33,8 +33,8 @@ channel-zero/
     ├── routes.rs          REST: create/join room, prompt sets
     ├── client_address.rs  the client address a room create counts against
     ├── ws.rs              WebSocket upgrade + frame/JSON conversion
-    ├── connection.rs      Room connection admission, identity, delivery + termination
-    ├── connection/replies.rs  direct result publication and snapshot markers
+    ├── connection.rs      Room connection admission, identity, writes + termination
+    ├── connection/replies.rs  direct publication, snapshot and broadcast ordering
     ├── room.rs            per-room actor: command queue, delivery + effect execution
     ├── room_game.rs       opaque, pure Room game: intents → ordered reactions
     ├── direct.rs          per-connection direct reply channel (fixed capacity)
@@ -93,18 +93,17 @@ subscription in place.
 
 In one actor turn, the actor publishes Room activity and broadcasts from any
 self-registration, then hands the direct result to the private Room connection
-reply module. On acceptance, the reply module cuts a fresh broadcast
-subscription and queues the complete snapshot. A typed start carries the
-subscription and acknowledged identity and projects to `Joined` for both
-admission and replay. The typed end carries the final event. Each actual
-message occupies one of 32 direct-queue slots. The runner drops the replaced
-subscription and any event selected from it, then delivers the direct prefix
-through the typed end before delivering post-cut broadcasts. Parser errors can
-interleave with that prefix. Direct replies take priority, including a readiness
-recheck before writing a selected broadcast. Broadcasts retain the 256-event
-lag/skip policy.
+reply module. It queues each accepted snapshot with a fresh subscription.
+Publication never waits, and each message uses one of 32 direct-queue slots.
+The module returns the admission outcome to the runner, then supplies one
+ordered message per write. On admission and successful replay it replaces any
+prior subscription, discards any broadcast selected from it and starts with
+`Joined`. Only the final snapshot message unlocks broadcasts, even when parser
+errors interleave. A rejected replay delivers its error and preserves waiting
+updates. The module rechecks direct replies before returning a selected
+broadcast and skips missed events after lag in the 256-event buffer.
 
-Scoped input/output futures run under overflow and actor-closure supervision.
+The runner supervises input and every sink write for overflow and actor closure.
 Any terminal event cancels sibling work, including pending writes, and drops
 the guard; cancelling the runner does the same. No detached forwarding task
 keeps a socket alive. The runner reports initial host acceptance to the
