@@ -1,5 +1,5 @@
-//! One socket's Room connection: admission, acknowledged identity, snapshot
-//! prefixes, bounded delivery and termination. Transport adapters supply only
+//! One socket's Room connection: admission, acknowledged identity, supervised
+//! writes and termination. Transport adapters supply only
 //! framed events and a server-event sink; the actor owns game state.
 
 mod replies;
@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
-use tokio::sync::{broadcast, mpsc::error::TryRecvError};
 
 use crate::protocol::{ClientMsg, ErrorCode, Role, ServerMsg};
 use crate::registry::{OpenSocketError, Registry};
@@ -18,7 +17,7 @@ use crate::room_game::AcknowledgedIdentity;
 #[cfg(test)]
 pub(crate) use replies::channel as reply_channel;
 pub(crate) use replies::ReplySender;
-use replies::{Reply, ReplyReceiver};
+use replies::{Admission, Delivery};
 
 /// Bound the final removal error even when an earlier socket write is stalled.
 const REMOVAL_WRITE_GRACE: Duration = Duration::from_secs(1);
@@ -89,8 +88,8 @@ where
             return;
         }
     };
-    let (direct_tx, mut direct_rx) = replies::channel();
-    let overflowed = direct_rx.overflowed();
+    let (direct_tx, pending) = replies::channel();
+    let overflowed = pending.overflowed();
     let removed = {
         let session = async {
             // The actor reads initial identity from JoinRoom, never these dispatch
@@ -107,22 +106,22 @@ where
             {
                 return;
             }
-            let Some(first) = direct_rx.recv().await else {
-                return;
-            };
-            let accepted = match first {
-                Reply::JoinAccepted(accepted) => accepted,
-                Reply::JoinRejected(message) => {
+            let (acknowledged, joined, delivery) = match pending.admit().await {
+                Some(Admission::Accepted {
+                    identity,
+                    joined,
+                    delivery,
+                }) => (identity, joined, delivery),
+                Some(Admission::Rejected(message)) => {
                     let _ = outgoing.send(message).await;
                     return;
                 }
-                Reply::Ordinary(_) | Reply::SnapshotEnd(_) => return,
+                None => return,
             };
             let identity = Identity {
                 code: handle.code.clone(),
-                acknowledged: accepted.identity.clone(),
+                acknowledged,
             };
-            let (joined, events) = accepted.into_joined();
             if identity.acknowledged.role.is_host() {
                 socket.host_joined();
             }
@@ -134,7 +133,7 @@ where
             tokio::select! {
                 biased;
                 () = forward_input(&mut incoming, &handle, &identity, direct_tx) => {},
-                () = deliver(direct_rx, events, &mut outgoing) => {},
+                () = deliver(delivery, &mut outgoing) => {},
             }
         };
         tokio::select! {
@@ -200,65 +199,12 @@ async fn forward_input<I, E>(
     }
 }
 
-async fn deliver<O>(
-    mut direct: ReplyReceiver,
-    mut events: broadcast::Receiver<ServerMsg>,
-    outgoing: &mut O,
-) where
+async fn deliver<O>(mut delivery: Delivery, outgoing: &mut O)
+where
     O: Sink<ServerMsg> + Unpin,
 {
-    // Joined has been sent; the rest of its snapshot prefix is still pending.
-    let mut snapshot = true;
-    let mut selected_broadcast = None;
-    loop {
-        if direct.is_overflowed() {
-            return;
-        }
-        let reply = match direct.try_recv() {
-            Ok(reply) => Some(reply),
-            Err(TryRecvError::Disconnected) => return,
-            Err(TryRecvError::Empty) if snapshot => direct.recv().await,
-            Err(TryRecvError::Empty) => {
-                if let Some(message) = selected_broadcast.take() {
-                    // Rechecked direct readiness on this iteration, immediately
-                    // before beginning the selected broadcast's write.
-                    if direct.is_overflowed() || outgoing.send(message).await.is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                tokio::select! {
-                    biased;
-                    reply = direct.recv() => reply,
-                    event = events.recv() => {
-                        match event {
-                            Ok(message) => selected_broadcast = Some(message),
-                            Err(broadcast::error::RecvError::Lagged(_)) => {},
-                            Err(broadcast::error::RecvError::Closed) => return,
-                        }
-                        // A broadcast can become ready after the direct branch
-                        // was polled. Loop to check direct readiness again.
-                        continue;
-                    }
-                }
-            }
-        };
-        let Some(reply) = reply else { return };
-        let message = match reply {
-            Reply::JoinAccepted(accepted) => {
-                let (joined, subscription) = accepted.into_joined();
-                events = subscription;
-                selected_broadcast = None;
-                snapshot = true;
-                joined
-            }
-            Reply::SnapshotEnd(message) => {
-                snapshot = false;
-                message
-            }
-            Reply::Ordinary(message) | Reply::JoinRejected(message) => message,
-        };
-        if direct.is_overflowed() || outgoing.send(message).await.is_err() {
+    while let Some(message) = delivery.recv().await {
+        if outgoing.send(message).await.is_err() {
             return;
         }
     }

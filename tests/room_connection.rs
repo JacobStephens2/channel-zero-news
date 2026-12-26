@@ -263,6 +263,59 @@ async fn replay_discards_old_backlog_and_finishes_prefix_before_new_broadcasts()
 }
 
 #[tokio::test]
+async fn accepted_replays_replace_backlog_and_rejection_preserves_pending_updates() {
+    async fn expect_roster_and_progress(host: &mut Connection, names: &[&str]) {
+        roster(host.recv().await, names);
+        assert!(matches!(
+            host.recv().await,
+            ServerMsg::SubmissionProgress { total, .. } if total == names.len()
+        ));
+    }
+
+    let (registry, room) = room().await;
+    let mut host = Connection::admit(&registry, join(&room, Role::Host, None)).await;
+    let mut display = Connection::admit(&registry, join(&room, Role::Display, None)).await;
+    host.send(ClientMsg::Ping).await;
+    assert_eq!(host.blocked().await, ServerMsg::Pong);
+
+    for name in ["Ann", "Bo"] {
+        host.send(ClientMsg::AddPlayer { name: name.into() }).await;
+        host.send(join(&room, Role::Host, None)).await;
+    }
+    host.send(ClientMsg::AddPlayer { name: "Cy".into() }).await;
+    host.send(ClientMsg::JoinRoom {
+        code: room.code.clone(),
+        role: Role::Host,
+        name: None,
+        token: None,
+    })
+    .await;
+    host.send(ClientMsg::Ping).await;
+    // Reading the next frame proves dispatch finished. The display's Pong
+    // proves the actor processed that Ping before we release the host's write.
+    host.frame(Incoming::NonText).await;
+    display.barrier().await;
+
+    for names in [&["Ann"][..], &["Ann", "Bo"]] {
+        assert_eq!(
+            host.recv().await,
+            ServerMsg::Joined {
+                role: Role::Host,
+                name: None,
+            }
+        );
+        expect_roster_and_progress(&mut host, names).await;
+    }
+    assert_error(host.recv().await, ErrorCode::Forbidden);
+    assert_eq!(host.recv().await, ServerMsg::Pong);
+    expect_roster_and_progress(&mut host, &["Ann", "Bo", "Cy"]).await;
+
+    // Any duplicate from the old backlog would precede this live update.
+    host.send(ClientMsg::AddPlayer { name: "Dee".into() }).await;
+    expect_roster_and_progress(&mut host, &["Ann", "Bo", "Cy", "Dee"]).await;
+}
+
+#[tokio::test]
 async fn blocked_output_overflow_terminates_and_another_connection_remains_responsive() {
     let (registry, room) = room().await;
     let mut host = Connection::admit(&registry, join(&room, Role::Host, None)).await;
