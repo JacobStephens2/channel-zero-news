@@ -2,8 +2,12 @@
 //!
 //! No site may frame a client response, so every response from the
 //! application router carries `Content-Security-Policy: frame-ancestors
-//! 'none'` and `X-Frame-Options: DENY`, and each Apache proxy vhost in
-//! `deploy/` sets the same headers for the responses it serves.
+//! 'none'` and `X-Frame-Options: DENY`, and every Apache vhost in
+//! `deploy/` sets the same headers for the responses it serves. Each
+//! vhost unsets the application copy on success and then sets one copy
+//! with `always`, so proxied responses keep one copy and responses
+//! Apache makes itself (redirects and proxy errors) carry the headers
+//! too.
 
 use std::path::PathBuf;
 
@@ -15,6 +19,12 @@ use channel_zero::state::PromptSet;
 mod common;
 
 use common::http;
+
+/// The framing restriction headers every client response must carry.
+const FRAMING_HEADERS: [(&str, &str); 2] = [
+    ("content-security-policy", "frame-ancestors 'none'"),
+    ("x-frame-options", "DENY"),
+];
 
 fn prompt_sets() -> Vec<PromptSet> {
     vec![PromptSet {
@@ -37,10 +47,7 @@ async fn spawn_server(prompts: Vec<PromptSet>) -> String {
 }
 
 fn assert_framing_headers(headers: &reqwest::header::HeaderMap, context: &str) {
-    for (name, expected) in [
-        ("content-security-policy", "frame-ancestors 'none'"),
-        ("x-frame-options", "DENY"),
-    ] {
+    for (name, expected) in FRAMING_HEADERS {
         let values: Vec<_> = headers.get_all(name).iter().collect();
         assert_eq!(
             values.len(),
@@ -210,7 +217,8 @@ fn apache_tokens(line: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_proxy_vhost_sets_framing_restriction_headers_so_apache_cannot_serve_a_framable_response() {
+fn every_vhost_sets_one_framing_header_copy_on_every_response_so_apache_cannot_serve_a_framable_response(
+) {
     let deploy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("deploy");
     let mut configs: Vec<PathBuf> = std::fs::read_dir(&deploy)
         .unwrap_or_else(|e| panic!("read {}: {e}", deploy.display()))
@@ -220,7 +228,7 @@ fn every_proxy_vhost_sets_framing_restriction_headers_so_apache_cannot_serve_a_f
     configs.sort();
     assert!(!configs.is_empty(), "no Apache configs under deploy/");
 
-    let mut proxy_vhosts = Vec::new();
+    let mut vhosts = Vec::new();
     for config in &configs {
         let text = std::fs::read_to_string(config)
             .unwrap_or_else(|e| panic!("read {}: {e}", config.display()));
@@ -236,35 +244,39 @@ fn every_proxy_vhost_sets_framing_restriction_headers_so_apache_cannot_serve_a_f
             }
             if trimmed.starts_with("</virtualhost") {
                 let lines = block.take().expect("closing an open VirtualHost");
-                let proxies = lines.iter().any(|line| {
-                    apache_tokens(line)
-                        .first()
-                        .is_some_and(|first| first.eq_ignore_ascii_case("proxypass"))
-                });
-                if proxies {
-                    proxy_vhosts.push((name.to_string(), lines));
-                }
+                vhosts.push((name.to_string(), lines));
             }
         }
         assert!(block.is_none(), "{name}: unclosed VirtualHost block");
     }
 
     assert!(
-        !proxy_vhosts.is_empty(),
-        "no deploy/ VirtualHost uses ProxyPass, so this test would pass vacuously"
+        !vhosts.is_empty(),
+        "no VirtualHost under deploy/, so this test would pass vacuously"
     );
-    for (name, lines) in &proxy_vhosts {
-        for (header, expected) in [
-            ("content-security-policy", "frame-ancestors 'none'"),
-            ("x-frame-options", "DENY"),
-        ] {
-            let mut values = Vec::new();
+    for (name, lines) in &vhosts {
+        for (header, expected) in FRAMING_HEADERS {
+            let mut records = Vec::new();
+            let mut nested = Vec::new();
+            let mut depth = 0usize;
             for line in lines {
                 if line.trim_start().starts_with('#') {
                     continue;
                 }
+                let trimmed = line.trim().to_ascii_lowercase();
+                if trimmed.starts_with("</") && !trimmed.starts_with("</virtualhost") {
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                if trimmed.starts_with('<')
+                    && !trimmed.starts_with("</")
+                    && !trimmed.starts_with("<virtualhost")
+                {
+                    depth += 1;
+                    continue;
+                }
                 let tokens = apache_tokens(line);
-                // Header [always|onsuccess] set <name> <value>
+                // Header [condition] action <name> [value]
                 let mut rest = tokens.iter().map(String::as_str);
                 if !rest
                     .next()
@@ -272,14 +284,14 @@ fn every_proxy_vhost_sets_framing_restriction_headers_so_apache_cannot_serve_a_f
                 {
                     continue;
                 }
-                let mut action = rest.next().unwrap_or_default();
-                if action.eq_ignore_ascii_case("always") || action.eq_ignore_ascii_case("onsuccess")
+                let second = rest.next().unwrap_or_default();
+                let (condition, action) = if second.eq_ignore_ascii_case("always")
+                    || second.eq_ignore_ascii_case("onsuccess")
                 {
-                    action = rest.next().unwrap_or_default();
-                }
-                if !action.eq_ignore_ascii_case("set") {
-                    continue;
-                }
+                    (second.to_ascii_lowercase(), rest.next().unwrap_or_default())
+                } else {
+                    ("onsuccess".to_string(), second)
+                };
                 let Some(header_name) = rest.next() else {
                     continue;
                 };
@@ -287,13 +299,32 @@ fn every_proxy_vhost_sets_framing_restriction_headers_so_apache_cannot_serve_a_f
                     continue;
                 }
                 let value: Vec<_> = rest.collect();
-                values.push(value.join(" "));
+                let value = value.join(" ");
+                let action = action.to_ascii_lowercase();
+                let record = if value.is_empty() {
+                    format!("{condition} {action}")
+                } else {
+                    format!("{condition} {action} {value}")
+                };
+                if depth == 0 {
+                    records.push(record);
+                } else {
+                    nested.push(record);
+                }
             }
+            assert!(
+                nested.is_empty(),
+                "{name} scopes {header} inside a nested container, so it \
+                 does not cover every response: {nested:?}"
+            );
             assert_eq!(
-                values,
-                [expected.to_string()],
-                "{name} must set {header} to {expected:?} exactly once in \
-                 the proxy VirtualHost"
+                records,
+                [
+                    "onsuccess unset".to_string(),
+                    format!("always set {expected}")
+                ],
+                "{name} must unset {header} on success and always set it \
+                 to {expected:?} exactly once in the VirtualHost"
             );
         }
     }
