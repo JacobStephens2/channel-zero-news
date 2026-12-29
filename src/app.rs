@@ -4,12 +4,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
+    http::{header, HeaderValue},
     routing::{get, post},
     Router,
 };
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::db::Db;
@@ -81,6 +83,17 @@ pub fn build_router(state: AppState, static_dir: &str) -> Router {
         .fallback_service(ServeDir::new(static_dir))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
+        // No site may frame a client response. These framing restriction
+        // layers are outermost so they also cover CORS preflights, error
+        // results and the static fallback.
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'none'"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
         .with_state(state)
 }
 
